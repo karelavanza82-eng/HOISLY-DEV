@@ -44,7 +44,15 @@ internal fun GlyphLiquidGlassClock(
 ) {
     val source = LocalGlassSource.current
     val density = LocalDensity.current
-    val painter = remember { LiquidGlassPainter() }
+    // LiquidGlassPainter uses APIs introduced in Android 13 (API 33).
+    // Keep the app's minSdk at 31 and only create the painter on supported devices.
+    val painter = remember {
+        if (Build.VERSION.SDK_INT >= LIQUID_GLASS_MIN_SDK) {
+            LiquidGlassPainter()
+        } else {
+            null
+        }
+    }
     val frame = remember { LiquidGlassFrame() }
     val mask = remember { AndroidPath() }
     val paint = remember {
@@ -76,7 +84,7 @@ internal fun GlyphLiquidGlassClock(
         paint.getTextPath(text, 0, text.length, textLeft, baseline, mask)
 
         val glassSource = source
-        if (liquidGlass && Build.VERSION.SDK_INT >= LIQUID_GLASS_MIN_SDK && glassSource?.sharp != null && glassSource.body != null && isLiquidGlassReady()) {
+        if (liquidGlass && painter != null && Build.VERSION.SDK_INT >= LIQUID_GLASS_MIN_SDK && glassSource?.sharp != null && glassSource.body != null && isLiquidGlassReady()) {
             frame.outline = GlassOutline.rounded(size.width, size.height, 0f, 0f, 0f, 0f)
             frame.windowPos = Offset(pos[0], pos[1])
             frame.rim = with(density) { 13.dp.toPx() }
