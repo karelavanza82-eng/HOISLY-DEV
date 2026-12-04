@@ -370,7 +370,7 @@
         <item quantity="many">%1$s, %2$d notifications</item>
         <item quantity="other">%1$s, %2$d notifications</item>
     </plurals>
-    <string name="control_center_title">Control Center</string>
+    <string name="control_center_title">Control Center Hiosly</string>
     <string name="notification_center_title">Notification Center</string>
     <string name="lock_screen_title">Lock Screen</string>
     <string name="lock_screen_unlock">Unlock</string>
@@ -469,7 +469,7 @@
     <string name="backup_confirm_body">Your current settings and home screen layout will be replaced, and Hoisly will restart.</string>
     <string name="backup_restore_action">Restore</string>
     <string name="app_name" translatable="false">Hiosly</string>
-    <string name="a11y_label">Dynamic Island</string>
+    <string name="a11y_label">Hiosly</string>
     <string name="tile_label">Îlot</string>
     <string name="a11y_desc">Affiche une capsule de style Dynamic Island au-dessus de la caméra : musique, minuteurs, téléchargements, lampe torche et événements système. Le service identifie l’application ouverte pour masquer le lecteur et afficher les paiements. Il lit uniquement les écrans des applications de navigation, de l’Horloge et de paiement lorsqu’elles sont ouvertes : distance au prochain virage, rue, arrivée et direction pour la navigation ; minuteur et chronomètre pour l’Horloge ; écran de paiement et montant pour afficher « Approchez du terminal » puis « Payé ». Les données lues restent sur le téléphone. Le titre, l’artiste, l’album et la durée du morceau sont envoyés pour rechercher les paroles. Si la météo est activée, la ville choisie et ses coordonnées sont envoyées à Open-Meteo ; aucune autorisation de localisation n’est demandée. Pour le geste facultatif de retour en haut, le service vérifie les éléments défilables de l’application ouverte sans lire leur texte.</string>
         <string name="row_about">About Hiosly</string>
@@ -477,7 +477,7 @@
         <string name="about_project_location">Project created in</string>
         <string name="about_project_location_value">Sragen, Central Java, Indonesia</string>
         <string name="about_description">A personal Android launcher project.</string>
-        <string name="about_version">Version 2.1.1</string>
+        <string name="about_version">Version 2.2.1</string>
         <string name="widget_worldclock">World Clock</string>
         <string name="widget_worldclock_description">See the local time and date.</string>
         <string name="widget_variant_worldclock">World Clock</string>
@@ -537,6 +537,99 @@
     <string name="bold_clock_style_liquid">Liquid Glass</string>
     <string name="edit_remove_empty_pages">Remove Empty Pages</string>
     <string name="widget_bold_clock">Bold Clock</string>
-    <string name="widget_bold_clock_description">A bold digital clock. Pinch to resize and choose a heavy number style.</string>
+    <string name="widget_bold_clock_description">The big tall clock from the lock screen. Long-press to change its brightness.</string>
     <string name="widget_variant_bold_clock">Bold Digital</string>
+    <string name="unlock_animation_title">Hoisly iOS Spring Unlock</string>
+    
+    <string name="subtype_en_us">English (US)</string>
+    
+    <string name="subtype_es_es">Spanish (Español)</string>
+    
+    <string name="subtype_fr_fr">French (Français)</string>
+    
+    <string name="subtype_de_de">German (Deutsch)</string>
+    
+    <string name="subtype_ru_ru">Russian (Русский)</string>
+    
+    <string name="subtype_ar">Arabic (العربية)</string>
+
+    
+    
+    <string name="section_activation">Activation</string>
+    
+    <string name="section_appearance">Appearance</string>
+    
+    <string name="section_audio_haptics">Key Sounds &amp; Haptics</string>
+    
+    <string name="section_typing">Typing &amp; Autocorrect</string>
+    
+    <string name="section_languages">Languages &amp; Layouts</string>
+    
+    <string name="section_clipboard">Clipboard Manager</string>
+    
+    <string name="section_translation">Inline Translation</string>
+    
+    <string name="section_about">About &amp; Privacy</string>
+
+    
+    <string name="theme_title">Theme</string>
+    
+    <string name="theme_system">Match System</string>
+    
+    <string name="theme_light">iOS Light</string>
+    
+    <string name="theme_dark">iOS Dark</string>
+
+    
+    <string name="key_height">Keyboard Height</string>
+    
+    <string name="key_popups">Key Popups (Magnifier)</string>
+    
+    <string name="key_popups_desc">Show enlarged key bubble above finger</string>
+
+    
+    <string name="sound_enabled">Keystroke Sounds</string>
+    
+    <string name="sound_volume">Keystroke Sound Volume</string>
+    
+    <string name="haptics_enabled">Haptic Feedback</string>
+    
+    <string name="haptics_strength">Taptic Engine Haptic Intensity</string>
+
+    
+    <string name="autocorrect">Auto-Correction</string>
+    
+    <string name="predictive_text">Predictive Text Bar</string>
+    
+    <string name="gesture_typing">Glide / Gesture Typing</string>
+    
+    <string name="double_space_period">Double-Tap Space for Period</string>
+    
+    <string name="spacebar_trackpad">Spacebar Cursor Trackpad</string>
+    
+    <string name="spacebar_trackpad_desc">Long press spacebar and drag to navigate cursor</string>
+
+    
+    <string name="clipboard_history">Clipboard History</string>
+    
+    <string name="clipboard_auto_suggest">Suggest Recent Clipboard in Strip</string>
+    
+    <string name="clear_clipboard">Clear Clipboard History</string>
+
+    
+    <string name="translation_enabled">Inline Translation Tool</string>
+    
+    <string name="translation_target">Default Target Language</string>
+    
+    <string name="translation_endpoint">LibreTranslate API Endpoint</string>
+
+    
+    <string name="privacy_title">100% Offline Privacy Guarantee</string>
+    
+    <string name="privacy_desc">iOS Keyboard never logs keystrokes, passwords, or personal data. No analytics or tracking.</string>
+    
+    <string name="version_title">Version</string>
+    
+    <string name="license_title">Open Source License</string>
+
 </resources>

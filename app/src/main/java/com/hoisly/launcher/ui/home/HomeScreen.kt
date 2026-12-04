@@ -4,9 +4,14 @@ import android.appwidget.AppWidgetProviderInfo
 import android.content.pm.ShortcutInfo
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.Animatable
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.graphics.BlurEffect
+import androidx.compose.ui.graphics.TileMode
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.layout.Box
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.graphics.Color
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.WindowInsets
@@ -45,8 +50,6 @@ import com.hoisly.launcher.settings.IconArea
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.hoisly.launcher.LauncherViewModel
-import com.hoisly.launcher.panels.PanelController
-import com.hoisly.launcher.panels.PanelHost
 import androidx.compose.runtime.CompositionLocalProvider
 import com.hoisly.launcher.data.WidgetTarget
 import com.hoisly.launcher.ui.widgets.LocalWidgetEnvironment
@@ -82,6 +85,10 @@ interface LauncherActions {
     fun openBatterySettings()
     fun openWeatherSettings()
     fun pickWidgetPhoto(widgetId: String)
+    /** Opens the phone's gallery app (a tap on a photo widget that already has its photo). */
+    fun openGallery()
+    /** Opens the photo of a photo widget straight in the gallery/viewer; falls back to [openGallery]. */
+    fun openWidgetPhoto(widgetId: String)
     /** Binds (asking the user if needed), configures and places another app's widget. */
     fun addAppWidget(info: AppWidgetProviderInfo, target: WidgetTarget)
 }
@@ -108,7 +115,6 @@ fun HomeScreen(vm: LauncherViewModel, actions: LauncherActions) {
     val visibleApps by vm.visibleApps.collectAsStateWithLifecycle()
     val settings = LocalSettingsState.current
     val scope = rememberCoroutineScope()
-    val panels = remember(scope) { PanelController(scope) }
     val density = LocalDensity.current
     // Group names follow the UI language; read from the Activity so the in-app language applies.
     val context = LocalContext.current
@@ -187,7 +193,7 @@ fun HomeScreen(vm: LauncherViewModel, actions: LauncherActions) {
     val todayWidgets = remember { widgetCallbacks(vm, actions, drag, onToday = true) }
     val widgetMenu = remember { widgetMenuActions(vm, actions) }
 
-    val dispatcher = remember(vm, actions, drag, pager, scope, panels) { homeDispatcher(vm, actions, drag, pager, scope, panels) }
+    val dispatcher = remember(vm, actions, drag, pager, scope) { homeDispatcher(vm, actions, drag, pager, scope) }
     LaunchedEffect(dispatcher) {
         vm.homePressed.collect {
             val prefs = vm.settings.state.value
@@ -221,6 +227,7 @@ fun HomeScreen(vm: LauncherViewModel, actions: LauncherActions) {
     // Capture the delegated State value in an immutable local for graphicsLayer lambdas.
     // Kotlin cannot smart-cast a delegated property across a captured lambda.
     val currentAppTransition = appTransition
+    val launchSource = rememberUpdatedState(appTransition?.bounds)
     val resumeEnabled by rememberUpdatedState(settings.resumeAnimation)
     LaunchedEffect(Unit) {
         vm.returnedHome.collect {
@@ -230,12 +237,37 @@ fun HomeScreen(vm: LauncherViewModel, actions: LauncherActions) {
         }
     }
 
+    // Second half of the unlock animation (the lock screen plays the first half): see UnlockMotion. Both values
+    // are read only in layer / draw blocks, so the animation never recomposes the home screen.
+    val unlockActive = remember { mutableStateOf(false) }
+    val unlockProgress = remember { Animatable(0f) }
+    val speedPercent by rememberUpdatedState(settings.animationSpeedPercent)
+    LaunchedEffect(vm) {
+        suspend fun playUnlock() {
+            // One hand-off plays once: a cue that arrives while the spring is running is dropped.
+            if (unlockActive.value) return
+            unlockActive.value = true
+            try {
+                UnlockMotion.playHome(unlockProgress, speedPercent)
+            } finally {
+                unlockActive.value = false
+            }
+        }
+        // Home was not composed yet when the unlock happened (cold start): play the stored cue once.
+        if (vm.pendingUnlock) {
+            vm.pendingUnlock = false
+            playUnlock()
+        }
+        vm.unlockedHome.collect {
+            vm.pendingUnlock = false
+            playUnlock()
+        }
+    }
+
     // 0 = sharp, 1 = fully blurred. Read only in layer blocks: it never recomposes the screen.
-    val overlayOpen = appTransition?.phase == AppTransitionPhase.Opening || panels.panel != null || menu != null || openFolder != null || search != null || openGroupId != null || chooserApp != null || gallery
-    val ios27Launch = appTransition != null && settings.appAnimationStyle == "IOS27"
-    val styledLaunch = appTransition != null && settings.appAnimationStyle != "HOISLY"
+    val overlayOpen = appTransition?.phase == AppTransitionPhase.Opening || menu != null || openFolder != null || search != null || openGroupId != null || chooserApp != null || gallery
     val blur = animateFloatAsState(
-        if (overlayOpen && (settings.homeBlur || styledLaunch)) 1f else 0f,
+        if (overlayOpen && settings.homeBlur) 1f else 0f,
         Motion.fade(),
         label = "blur",
     )
@@ -246,7 +278,10 @@ fun HomeScreen(vm: LauncherViewModel, actions: LauncherActions) {
     val editInset = editInsetSpring.coerceAtLeast(0.dp)
     val liftedId = menu?.entry?.id
 
-    CompositionLocalProvider(LocalWidgetEnvironment provides widgetEnvironment) {
+    CompositionLocalProvider(
+        LocalWidgetEnvironment provides widgetEnvironment,
+        LocalLaunchSourceBounds provides launchSource,
+    ) {
     Box(
         Modifier
             .fillMaxSize()
@@ -258,28 +293,25 @@ fun HomeScreen(vm: LauncherViewModel, actions: LauncherActions) {
             },
     ) {
         ParallaxWallpaper(parallaxWallpaper, enabled = settings.homeBehavior.wallpaperParallax)
+        // UI Lab: darken the wallpaper behind the icons (icons and glass keep their own look).
+        if (settings.wallpaperDim > 0f) {
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .drawBehind { drawRect(Color.Black.copy(alpha = settings.wallpaperDim)) },
+            )
+        }
+        // Unlock animation: blurred / zoomed copy of the wallpaper under the icons.
+        UnlockWallpaperLayer(homeWallpaper, unlockActive, unlockProgress.asState())
         Box(
             Modifier
                 .fillMaxSize()
                 .graphicsLayer {
                     val p = resume.value
                     val transition = currentAppTransition
-                    if (ios27Launch && transition != null) {
-                        // Launchii Zoom In enlarges Hoisly Home around the tapped icon as the app card grows.
-                        val scale = 1f + (LaunchiiAppMotion.HOME_ZOOM - 1f) * appProgress.value
-                        scaleX = scale
-                        scaleY = scale
-                        transformOrigin = TransformOrigin(
-                            (transition.bounds.center.x / size.width).coerceIn(0f, 1f),
-                            (transition.bounds.center.y / size.height).coerceIn(0f, 1f),
-                        )
-                        alpha = 1f
-                    } else if (transition != null && settings.appAnimationStyle == "ANTICIPATE") {
-                        val p = appProgress.value.coerceIn(0f, 1f)
-                        val scale = if (p < 0.24f) 1f - 0.035f * (p / 0.24f) else 0.965f + 0.10f * ((p - 0.24f) / 0.76f)
-                        scaleX = scale
-                        scaleY = scale
-                        transformOrigin = TransformOrigin(0.5f, 0.5f)
+                    if (unlockActive.value) {
+                        // Each icon now plays its own (row-delayed) homeFx in HomeIcon's graphicsLayer, so the
+                        // wrapper just stays put and visible; it no longer scales/blurs the whole grid as one block.
                         alpha = 1f
                     } else {
                         val scale = (1.15f - 0.15f * p) * (1f - Motion.APP_HOME_SHRINK * appProgress.value)
@@ -352,6 +384,8 @@ fun HomeScreen(vm: LauncherViewModel, actions: LauncherActions) {
                         behavior = settings.homeBehavior,
                         gesturesEnabled = !vm.globalGestureBlocked(drag),
                         onAction = { dispatcher.execute(it, vm.settings.state.value.appLibrary, vm.globalGestureBlocked(drag)) },
+                        unlockActive = unlockActive.value,
+                        unlockProgress = unlockProgress.value,
                         modifier = Modifier
                             .pageTransition(settings.pageTransition) {
                                 (page - pager.currentPage) - pager.currentPageOffsetFraction
@@ -406,11 +440,15 @@ fun HomeScreen(vm: LauncherViewModel, actions: LauncherActions) {
                             callbacks = dockIcons,
                             hidden = entry.id == liftedId,
                             mergeTarget = drag.mergeArmed && drag.mergeCandidate == entry.id,
+                            // The dock sits under every grid row, so it lands last in the unlock cascade.
+                            unlockActive = unlockActive.value,
+                            unlockRow = state.grid.rows,
+                            unlockProgress = unlockProgress.value,
                         )
                     }
                 }
             }
-            BlurredHomeCopy(homeLayer, homeWallpaper, blur, (if (ios27Launch) settings.homeBlurRadius.coerceAtLeast(18f) else settings.homeBlurRadius).dp, Modifier.matchParentSize())
+            BlurredHomeCopy(homeLayer, homeWallpaper, blur, settings.homeBlurRadius.dp, Modifier.matchParentSize())
         }
 
         HomeOverlays(
@@ -431,9 +469,10 @@ fun HomeScreen(vm: LauncherViewModel, actions: LauncherActions) {
 
         AppTransitionOverlay(vm, appProgress)
 
-        PanelHost(panels, vm)
-
         DraggedIcon(drag)
+
+        // UI Lab: live frame-rate readout.
+        if (settings.showFps) FpsMeter()
     }
     }
 }

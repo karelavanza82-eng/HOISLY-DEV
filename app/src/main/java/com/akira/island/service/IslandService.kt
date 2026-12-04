@@ -37,6 +37,7 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import com.akira.island.core.Controls
+import com.hoisly.launcher.controlcenter.ShadeService
 import com.akira.island.core.GlassTilt
 import com.akira.island.core.GlassTiltFilter
 import com.akira.island.core.glassTiltFromGravity
@@ -82,7 +83,7 @@ import kotlin.math.floor
  * Меняется оно только с настройками и поворотом экрана. Невидимое окно касаний лежит ровно над
  * островом и передаёт касания в окно рисования; его перекладывают, когда остров замер.
  */
-class IslandService : AccessibilityService() {
+class IslandService : ShadeService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val handler = Handler(Looper.getMainLooper())
     private var wm: WindowManager? = null
@@ -147,6 +148,13 @@ class IslandService : AccessibilityService() {
     private var bubble = Rect.Zero
     /** С какого момента (uptimeMillis) окно касаний ждёт перекладки; 0 — не ждёт */
     private var touchSince = 0L
+    /** Когда окно касаний в последний раз перекладывалось (uptimeMillis) — для ограничения частоты роста */
+    private var touchLaidOutAt = 0L
+    /**
+     * Уведомление на экране (плюс короткая пауза после ухода): в альбомной ориентации оно показывается
+     * сверху по центру и прямо, а не боком от камеры.
+     */
+    private var noticeAtTop = false
     private val touchUpdate = Runnable {
         touchSince = 0L
         updateTouchWindow()
@@ -220,7 +228,6 @@ class IslandService : AccessibilityService() {
         runCatching { displays?.registerDisplayListener(displayListener, handler) }
 
         createWindows()
-        KeepAliveService.sync(this)
         IslandTile.refresh(this)
         events = SystemEvents(this).also { runCatching { it.start() } }
         keyguardShown = keyguard?.isKeyguardLocked == true
@@ -316,6 +323,20 @@ class IslandService : AccessibilityService() {
         scope.launch {
             IslandBus.chrono.map { items -> items.values.any { it.screenRecording } }
                 .distinctUntilChanged().collect { applyCurrentSettings() }
+        }
+
+        // Уведомление в альбомной ориентации: сверху по центру, как баннер на iPhone. Назад к камере
+        // остров возвращается, когда баннер уже ушёл, а не посреди его анимации.
+        scope.launch {
+            IslandBus.notice.map { it != null }.distinctUntilChanged().collectLatest { showing ->
+                if (showing) {
+                    noticeAtTop = true
+                } else {
+                    delay(NOTICE_EXIT_MS)
+                    noticeAtTop = false
+                }
+                applyCurrentSettings()
+            }
         }
 
         // «По расписанию»: проверяем ровно на границах часов и со включением экрана (пока телефон спит, ожидание стоит)
@@ -417,7 +438,14 @@ class IslandService : AccessibilityService() {
      * коснулись, система не сообщает. Поэтому, пока клавиатура на экране, ввод не закрываем:
      * его закрывает «Назад» (клавиатура прячется) или смахивание плашки вверх.
      */
-    private fun onOutsideTouch() {
+    private fun onOutsideTouch(rawX: Float, rawY: Float) {
+        // Окно касаний чуть отстаёт от острова, пока тот растёт (баннер, раскрытие). Касание внутри уже
+        // выросшего острова — не «мимо»: окно подгоняется, а остров не сворачивается из-под пальца.
+        val target = touchTarget()
+        if (target != null && target.contains(rawX.toInt(), rawY.toInt())) {
+            updateTouchWindow(grow = true)
+            return
+        }
         val replyOpen = IslandBus.reply.value != null
         when (com.akira.island.core.outsideTouchDecision(IslandBus.expanded.value, IslandBus.messageDetail.value,
             replyOpen, replyOpen && keyboardShown(), SettingsRepo.current.keepExpandedOnOutsideTouch)) {
@@ -506,6 +534,8 @@ class IslandService : AccessibilityService() {
         // «У камеры»: в альбомной ориентации остров повёрнут к краю с камерой; иначе — как обычно, сверху
         val turn = when {
             !landscape -> 0
+            // Баннер уведомления не выезжает боком из края с камерой: он падает сверху, как в портрете
+            noticeAtTop -> 0
             s.landscape == LandscapeMode.CAMERA -> rotation
             s.landscape == LandscapeMode.FOLLOW_NOTCH -> notchSideRotation(rotation)
             else -> 0
@@ -601,16 +631,19 @@ class IslandService : AccessibilityService() {
         scheduleBackdrop()
         // Во время анимации границы меняются каждый кадр, а перекладка окна — вызов системы посреди кадра,
         // от которого остров может дёрнуться, а на ColorOS — пропасть на треть секунды. Поэтому окно касаний
-        // перекладывается один раз, когда остров замер (120 мс без изменений), а если он движется долго
-        // (пасхалка) — не чаще раза в три секунды
+        // ужимается один раз, когда остров замер (120 мс без изменений), а если он движется долго
+        // (пасхалка) — не чаще раза в три секунды.
+        // Но РАСТИ окно обязано сразу: иначе касание по только что выросшему баннеру или раскрытому карточке
+        // попадает мимо окна, не доходит до острова и сворачивает его. Рост — не чаще раза в 48 мс и с запасом.
         val now = SystemClock.uptimeMillis()
         if (touchSince == 0L) touchSince = now
+        if (touchWindowTooSmall() && now - touchLaidOutAt >= TOUCH_GROW_MS) updateTouchWindow(grow = true)
         handler.removeCallbacks(touchUpdate)
         handler.postAtTime(touchUpdate, minOf(now + TOUCH_QUIET_MS, touchSince + TOUCH_MAX_WAIT_MS))
     }
 
-    private fun updateTouchWindow() {
-        val view = touch ?: return
+    /** Область острова (корпус и пузырь вместе) на экране, в пикселях; null — касаться нечего. */
+    private fun touchTarget(): android.graphics.Rect? {
         val area = when {
             body.isEmpty -> bubble
             bubble.isEmpty -> body
@@ -619,13 +652,33 @@ class IslandService : AccessibilityService() {
                 maxOf(body.right, bubble.right), maxOf(body.bottom, bubble.bottom),
             )
         }
-        val usable = visible && !area.isEmpty
+        if (!visible || area.isEmpty) return null
         val origin = IntArray(2)
         display?.getLocationOnScreen(origin)
-        val x = if (usable) origin[0] + floor(area.left).toInt() else -10
-        val y = if (usable) origin[1] + floor(area.top).toInt() else -10
-        val w = if (usable) ceil(area.width).toInt().coerceAtLeast(1) else 1
-        val h = if (usable) ceil(area.height).toInt().coerceAtLeast(1) else 1
+        return android.graphics.Rect(
+            origin[0] + floor(area.left).toInt(), origin[1] + floor(area.top).toInt(),
+            origin[0] + ceil(area.right).toInt(), origin[1] + ceil(area.bottom).toInt(),
+        )
+    }
+
+    /** Остров вышел за пределы текущего окна касаний (или окно ещё закрыто для касаний). */
+    private fun touchWindowTooSmall(): Boolean {
+        val target = touchTarget() ?: return false
+        return (touchParams.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) != 0 ||
+            target.left < touchParams.x || target.top < touchParams.y ||
+            target.right > touchParams.x + touchParams.width || target.bottom > touchParams.y + touchParams.height
+    }
+
+    private fun updateTouchWindow(grow: Boolean = false) {
+        val view = touch ?: return
+        val target = touchTarget()
+        val usable = target != null
+        // При росте — запас вокруг острова, чтобы следующие кадры анимации не требовали новой перекладки
+        val pad = if (grow) dp(TOUCH_GROW_PAD_DP) else 0
+        val x = if (target != null) target.left - pad else -10
+        val y = if (target != null) target.top - pad else -10
+        val w = if (target != null) (target.width() + 2 * pad).coerceAtLeast(1) else 1
+        val h = if (target != null) (target.height() + 2 * pad).coerceAtLeast(1) else 1
         val flags = if (usable) touchParams.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
         else touchParams.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
         if (touchParams.x == x && touchParams.y == y && touchParams.width == w && touchParams.height == h &&
@@ -634,7 +687,7 @@ class IslandService : AccessibilityService() {
         // Остров чуть сдвинулся или уменьшился, но остался внутри окна касаний — окно не трогаем: каждая
         // перекладка — лишний вызов системы и риск мигания на некоторых оболочках
         val slack = dp(8)
-        if (usable && flags == touchParams.flags && x >= touchParams.x && y >= touchParams.y &&
+        if (!grow && target != null && flags == touchParams.flags && x >= touchParams.x && y >= touchParams.y &&
             x + w <= touchParams.x + touchParams.width && y + h <= touchParams.y + touchParams.height &&
             touchParams.width - w <= slack && touchParams.height - h <= slack
         ) return
@@ -643,6 +696,7 @@ class IslandService : AccessibilityService() {
         touchParams.width = w
         touchParams.height = h
         touchParams.flags = flags
+        touchLaidOutAt = SystemClock.uptimeMillis()
         runCatching { wm?.updateViewLayout(view, touchParams) }
     }
 
@@ -723,6 +777,7 @@ class IslandService : AccessibilityService() {
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt()
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        super.onAccessibilityEvent(event)
         statusBar?.onAccessibilityEvent()
         scrollToTop?.onAccessibilityEvent(event)
         when (event?.eventType) {
@@ -864,12 +919,16 @@ class IslandService : AccessibilityService() {
         return pkg in imeSnapshot.packages
     }
 
-    override fun onInterrupt() { scrollToTop?.cancel() }
+    override fun onInterrupt() {
+        scrollToTop?.cancel()
+        super.onInterrupt()
+    }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         scrollToTop?.cancel()
         IslandBus.landscape.value = newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE
+        statusBar?.onConfigurationChanged()
     }
 
     override fun onDestroy() {
@@ -882,8 +941,6 @@ class IslandService : AccessibilityService() {
         handler.removeCallbacks(backdropUpdate)
         backdrop?.close(); backdrop = null
         bubbleBackdrop?.close(); bubbleBackdrop = null
-        // Остров выключили в спец. возможностях — держать его процесс больше незачем
-        stopService(Intent(this, KeepAliveService::class.java))
         handler.removeCallbacks(shoot)
         handler.removeCallbacks(showAgain)
         handler.removeCallbacks(touchUpdate)
@@ -927,22 +984,36 @@ private fun WindowManager.LayoutParams.cutoutAlways() {
 class TouchRoot(
     context: Context,
     private val target: () -> View?,
-    private val onOutside: () -> Unit,
+    private val onOutside: (rawX: Float, rawY: Float) -> Unit,
 ) : View(context) {
-    private val origin = IntArray(2)
+    private val touchOrigin = IntArray(2)
+    private val targetOrigin = IntArray(2)
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
         if (ev.actionMasked == MotionEvent.ACTION_OUTSIDE) {
-            onOutside()
+            onOutside(ev.rawX, ev.rawY)
             return true
         }
         val view = target() ?: return false
-        view.getLocationOnScreen(origin)
+        if (!view.isAttachedToWindow || !view.isShown) return false
+
+        // Translate from this touch-window's local coordinates into the drawing window's
+        // local coordinates. Using the actual window origins is reliable across cutouts,
+        // display rotations and OEMs that apply a non-zero accessibility-overlay offset.
+        getLocationOnScreen(touchOrigin)
+        view.getLocationOnScreen(targetOrigin)
         val copy = MotionEvent.obtain(ev)
-        // rawX - x — это левый верхний угол окна касаний на экране
-        copy.offsetLocation(ev.rawX - ev.x - origin[0], ev.rawY - ev.y - origin[1])
-        view.dispatchTouchEvent(copy)
-        copy.recycle()
+        try {
+            copy.offsetLocation(
+                (touchOrigin[0] - targetOrigin[0]).toFloat(),
+                (touchOrigin[1] - targetOrigin[1]).toFloat(),
+            )
+            view.dispatchTouchEvent(copy)
+        } finally {
+            copy.recycle()
+        }
+        // The touch window owns this hit region; don't let Android route the same tap to
+        // the app underneath after forwarding it to the island.
         return true
     }
 }
@@ -951,6 +1022,11 @@ class TouchRoot(
 private const val WINDOW_BAND_DP = 480
 private const val TOUCH_QUIET_MS = 120L
 private const val TOUCH_MAX_WAIT_MS = 3000L
+/** Рост окна касаний за анимацией: не чаще, и с запасом вокруг острова */
+private const val TOUCH_GROW_MS = 48L
+private const val TOUCH_GROW_PAD_DP = 24
+/** Сколько после ухода уведомления остров ещё остаётся «сверху», пока доигрывает анимация */
+private const val NOTICE_EXIT_MS = 450L
 
 /** Границы до целых пикселей наружу */
 private fun Rect.snapped() = Rect(floor(left), floor(top), ceil(right), ceil(bottom))

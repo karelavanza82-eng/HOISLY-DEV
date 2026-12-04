@@ -19,6 +19,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.BlurEffect
+import androidx.compose.ui.graphics.TileMode
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -105,8 +108,13 @@ fun HomeWidget(
     slotInset: Dp? = null,
     hidden: Boolean = false,
     mergeTarget: Boolean = false,
+    unlockActive: Boolean = false,
+    unlockRow: Int = 0,
+    unlockDelay: Float? = null,
+    unlockProgress: Float = 1f,
 ) {
     val haptic = launcherHaptics()
+    val density = LocalDensity.current
     var bounds by remember { mutableStateOf(Rect.Zero) }
     val currentEntry by rememberUpdatedState(entry)
     val currentCallbacks by rememberUpdatedState(callbacks)
@@ -147,7 +155,21 @@ fun HomeWidget(
         val body = widgetBodySize(DpSize(maxWidth, maxHeight), entry.span, entry.isSquare, slot.iconSize, showLabel, slotInset)
         Column(
             Modifier
-                .graphicsLayer { alpha = if (hidden) 0f else 1f }
+                .graphicsLayer {
+                    if (unlockActive) {
+                        val fx = UnlockMotion.homeFx(unlockProgress, unlockDelay ?: UnlockMotion.rowDelay(unlockRow))
+                        alpha = if (hidden) 0f else fx.contentAlpha
+                        scaleX = fx.contentScale
+                        scaleY = fx.contentScale
+                        translationY = with(density) { fx.contentTranslationYDp.dp.toPx() }
+                        val blurPx = with(density) { fx.contentBlurDp.dp.toPx() }
+                        renderEffect = if (blurPx > 0f) BlurEffect(blurPx, blurPx, TileMode.Clamp) else null
+                    } else {
+                        alpha = if (hidden) 0f else 1f
+                        translationY = 0f
+                        renderEffect = null
+                    }
+                }
                 .jiggle(editMode, jiggleSeed),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {

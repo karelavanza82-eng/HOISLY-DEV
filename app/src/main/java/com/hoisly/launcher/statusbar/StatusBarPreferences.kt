@@ -20,6 +20,10 @@ data class StatusBarPreferences(
     val showNetworkLabel: Boolean = true,
     val showWifi: Boolean = true,
     val showBattery: Boolean = true,
+    val showBluetooth: Boolean = true,
+    val showAlarm: Boolean = true,
+    val showHeadphones: Boolean = true,
+    val showVpn: Boolean = true,
     val hideInLandscape: Boolean = true,
     /** Experimental: asks SystemUI to hide its own clock/signal/battery slots (needs WRITE_SECURE_SETTINGS). */
     val hideSystemIcons: Boolean = false,
@@ -28,7 +32,7 @@ data class StatusBarPreferences(
     val verticalOffset: Float = 0f,
     /** 400 regular, 500 medium, 600 semibold, 700 bold. */
     val clockWeight: Int = DEFAULT_CLOCK_WEIGHT,
-    /** Independently selectable iPhone-inspired glyph families (0..4). */
+    /** Legacy theme values are retained only to read older preferences; the UI now uses one fixed icon family. */
     val batteryTheme: Int = 2,
     val wifiTheme: Int = 2,
     val signalTheme: Int = 2,
@@ -38,6 +42,7 @@ data class StatusBarPreferences(
     fun storedValues(): Map<String, Any> = mapOf(
         ENABLED to enabled, COLOR_MODE to colorMode.name, SHOW_SILENT to showSilent,
         SHOW_SIGNAL to showSignal, SHOW_NETWORK to showNetworkLabel, SHOW_WIFI to showWifi, SHOW_BATTERY to showBattery,
+        SHOW_BLUETOOTH to showBluetooth, SHOW_ALARM to showAlarm, SHOW_HEADPHONES to showHeadphones, SHOW_VPN to showVpn,
         HIDE_LANDSCAPE to hideInLandscape, HIDE_SYSTEM to hideSystemIcons, SCALE to scale,
         SIDE_PADDING to sidePadding, VERTICAL_OFFSET to verticalOffset, CLOCK_WEIGHT to clockWeight,
         BATTERY_THEME to batteryTheme, WIFI_THEME to wifiTheme, SIGNAL_THEME to signalTheme, CLOCK_THEME to clockTheme, AIRPLANE_THEME to airplaneTheme,
@@ -59,6 +64,10 @@ data class StatusBarPreferences(
         private const val SHOW_NETWORK = "sb_show_network"
         private const val SHOW_WIFI = "sb_show_wifi"
         private const val SHOW_BATTERY = "sb_show_battery"
+        private const val SHOW_BLUETOOTH = "sb_show_bluetooth"
+        private const val SHOW_ALARM = "sb_show_alarm"
+        private const val SHOW_HEADPHONES = "sb_show_headphones"
+        private const val SHOW_VPN = "sb_show_vpn"
         private const val HIDE_LANDSCAPE = "sb_hide_landscape"
         private const val HIDE_SYSTEM = "sb_hide_system"
         private const val SCALE = "sb_scale"
@@ -87,6 +96,10 @@ data class StatusBarPreferences(
                 showNetworkLabel = flag(SHOW_NETWORK, d.showNetworkLabel),
                 showWifi = flag(SHOW_WIFI, d.showWifi),
                 showBattery = flag(SHOW_BATTERY, d.showBattery),
+                showBluetooth = flag(SHOW_BLUETOOTH, d.showBluetooth),
+                showAlarm = flag(SHOW_ALARM, d.showAlarm),
+                showHeadphones = flag(SHOW_HEADPHONES, d.showHeadphones),
+                showVpn = flag(SHOW_VPN, d.showVpn),
                 hideInLandscape = flag(HIDE_LANDSCAPE, d.hideInLandscape),
                 hideSystemIcons = flag(HIDE_SYSTEM, false),
                 scale = number(SCALE, d.scale, SCALE_RANGE),
@@ -113,6 +126,15 @@ object StatusBarStore {
 
     private val mutable = MutableStateFlow(StatusBarPreferences())
     val state: StateFlow<StatusBarPreferences> = mutable
+
+    // A landscape pull-down is the only time the custom bar should be revealed when
+    // hideInLandscape is enabled. ShadeService updates this transient process-wide signal.
+    private val mutableLandscapeGesture = MutableStateFlow(false)
+    val landscapeGesture: StateFlow<Boolean> = mutableLandscapeGesture
+
+    fun setLandscapeGestureActive(active: Boolean) {
+        mutableLandscapeGesture.value = active
+    }
     private var prefs: SharedPreferences? = null
 
     @Synchronized

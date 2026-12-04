@@ -53,7 +53,7 @@ import com.hoisly.launcher.settings.PageTransition
 import com.hoisly.launcher.settings.SettingsState
 import com.hoisly.launcher.ui.home.pageTransition
 import com.hoisly.launcher.ui.home.HomePreview
-import com.hoisly.launcher.ui.home.drawAppTransitionVisual
+import com.hoisly.launcher.ui.home.drawHoislySignature
 import com.hoisly.launcher.ui.icon.AppIconImage
 import com.hoisly.launcher.ui.icon.IconLabel
 import com.hoisly.launcher.ui.shape.ContinuousRoundedShape
@@ -268,74 +268,26 @@ fun AnimationSettingsScreen(vm: SettingsViewModel, onBack: () -> Unit) {
                 color = Color.White.copy(alpha = 0.65f),
                 modifier = Modifier.padding(bottom = 8.dp),
             )
-            val previewName = when (settings.appAnimationStyle) {
-                "IOS27" -> "iOS 27"
-                "AURA" -> "Aura"
-                "SHUTTER" -> "Shutter"
-                "ORBIT" -> "Orbit"
-                "ANTICIPATE" -> "Anticipate"
-                "SCAN" -> "Scan"
-                "MIST" -> "Mist"
-                else -> "Default Hoisly"
-            }
             Text(
-                text = "Preview: $previewName",
+                text = "Preview: HOISLY SIGNATURE",
                 fontSize = 14.sp,
                 color = Color(0xFF8BC1FF),
                 modifier = Modifier.padding(bottom = 10.dp),
             )
             AppAnimationStylePreview(
-                style = settings.appAnimationStyle,
                 state = previewState,
                 wallpaper = wallpaper,
                 prefs = settings,
                 sampleApp = previewApp,
             )
         }
+        // The single unlock animation played right after the Hoisly lock screen is unlocked.
         item {
-            Text(
-                text = "Animation style",
-                fontSize = 16.sp,
-                color = Color.White,
-                modifier = Modifier.padding(top = 18.dp, bottom = 8.dp),
+            UnlockAnimationSection(
+                settings = settings,
+                previewState = previewState,
+                wallpaper = wallpaper,
             )
-            SettingsCard {
-                val styles = listOf(
-                    "HOISLY" to ("Default Hoisly" to "Animasi bawaan Hoisly seperti sebelumnya"),
-                    "IOS27" to ("iOS 27" to "Zoom spring dari ikon ke layar, lalu kembali ke ikon"),
-                    "AURA" to ("Aura" to "Cahaya warna aplikasi tumbuh dari ikon, wallpaper meredup"),
-                    "SHUTTER" to ("Shutter" to "Lapisan horizontal terbuka bertahap dari posisi ikon"),
-                    "ORBIT" to ("Orbit" to "Enam cahaya berputar mengelilingi titik asal ikon"),
-                    "ANTICIPATE" to ("Anticipate" to "Layar mundur sedikit lalu melesat ke depan"),
-                    "SCAN" to ("Scan" to "Dua garis cahaya membelah layar dengan efek frosted"),
-                    "MIST" to ("Mist" to "Kabut cahaya lembut bergerak dari tepi layar"),
-                )
-                styles.forEach { (style, details) ->
-                    val selected = settings.appAnimationStyle == style
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 5.dp)
-                            .clip(RoundedCornerShape(18.dp))
-                            .background(if (selected) Color.White.copy(alpha = 0.12f) else Color.White.copy(alpha = 0.045f))
-                            .border(
-                                if (selected) 1.5.dp else 1.dp,
-                                if (selected) Color(0xFF55A7FF) else Color.White.copy(alpha = 0.12f),
-                                RoundedCornerShape(18.dp),
-                            )
-                            .clickable { vm.settings.setAppAnimationStyle(style) }
-                            .padding(14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(14.dp),
-                    ) {
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                            Text(details.first, fontSize = 15.sp, color = Color.White)
-                            Text(details.second, fontSize = 12.sp, color = Color.White.copy(alpha = 0.65f))
-                        }
-                        if (selected) Text("✓", color = Color(0xFF55A7FF), fontSize = 22.sp)
-                    }
-                }
-            }
         }
     }
 }
@@ -347,7 +299,6 @@ fun AnimationSettingsScreen(vm: SettingsViewModel, onBack: () -> Unit) {
  */
 @Composable
 private fun AppAnimationStylePreview(
-    style: String,
     state: com.hoisly.launcher.data.HomeState,
     wallpaper: androidx.compose.ui.graphics.ImageBitmap?,
     prefs: SettingsState,
@@ -362,31 +313,16 @@ private fun AppAnimationStylePreview(
             else -> Color(0xFFE46A42)
         }
     }
-    LaunchedEffect(style, prefs.animationSpeedPercent) {
-        val speedFactor = (1.35f - prefs.animationSpeedPercent.coerceIn(0, 100) / 100f * 0.7f).coerceIn(0.55f, 1.35f)
-        val duration = when (style) {
-            "IOS27" -> 650
-            "AURA" -> 520
-            "SHUTTER" -> 500
-            "ORBIT" -> 620
-            "ANTICIPATE" -> 480
-            "SCAN" -> 520
-            "MIST" -> 580
-            else -> 420
-        }
-        val easing = when (style) {
-            "IOS27", "ANTICIPATE" -> com.hoisly.launcher.ui.home.LaunchiiAppMotion.spring((duration * speedFactor).toLong())
-            "SHUTTER" -> androidx.compose.animation.core.LinearOutSlowInEasing
-            "ORBIT" -> androidx.compose.animation.core.FastOutSlowInEasing
-            "AURA", "SCAN", "MIST" -> androidx.compose.animation.core.CubicBezierEasing(0.2f, 0f, 0f, 1f)
-            else -> FastOutSlowInEasing
-        }
+    LaunchedEffect(prefs.animationSpeedPercent) {
+        val sig = com.hoisly.launcher.ui.home.SignatureMotion
+        val openMs = sig.durationMs(sig.OPEN_MS, prefs.animationSpeedPercent)
+        val closeMs = sig.durationMs(sig.CLOSE_MS, prefs.animationSpeedPercent)
         while (true) {
             progress.snapTo(0f)
             delay(350)
-            progress.animateTo(1f, tween((duration * speedFactor).roundToInt().coerceAtLeast(1), easing = easing))
+            progress.animateTo(1f, tween(openMs, easing = sig.openEasing))
             delay(420)
-            progress.animateTo(0f, tween((duration * 0.82f * speedFactor).roundToInt().coerceAtLeast(1), easing = easing))
+            progress.animateTo(0f, tween(closeMs, easing = sig.closeEasing))
             delay(550)
         }
     }
@@ -414,7 +350,7 @@ private fun AppAnimationStylePreview(
                 val iconLeft = iconCenterX - iconW / 2f
                 val iconTop = iconCenterY - iconH / 2f
                 val bounds = Rect(iconLeft, iconTop, iconLeft + iconW, iconTop + iconH)
-                drawAppTransitionVisual(style, bounds, null, previewColor, progress.value)
+                drawHoislySignature(bounds, null, previewColor, progress.value)
             }
             if (progress.value > 0.78f) {
                 Box(

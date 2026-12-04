@@ -87,6 +87,8 @@ class SettingsActivity : ComponentActivity(), SettingsActions {
         setContent {
             val settings by vm.settings.state.collectAsStateWithLifecycle()
             val glass by vm.glass.collectAsStateWithLifecycle()
+            val wallpaperVersion = com.hoisly.launcher.ui.glass.rememberWallpaperVersion()
+            androidx.compose.runtime.LaunchedEffect(wallpaperVersion) { vm.refreshGlassFor(wallpaperVersion) }
             CompositionLocalProvider(
                 LocalSettingsState provides settings,
                 LocalGlassSource provides glass,
@@ -141,6 +143,8 @@ class SettingsActivity : ComponentActivity(), SettingsActions {
         runCatching { startActivity(intent) }
             .onFailure { runCatching { startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)) } }
     }
+
+
 
     override fun setAppLanguage(tag: String?) {
         AppLanguage.set(this, tag)

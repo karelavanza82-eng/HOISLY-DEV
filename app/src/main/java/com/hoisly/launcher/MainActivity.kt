@@ -1,6 +1,8 @@
 package com.hoisly.launcher
 
 import com.hoisly.launcher.ui.theme.Motion
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import android.Manifest
 import android.content.ContentUris
@@ -9,7 +11,6 @@ import android.provider.CalendarContract
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import android.app.ActivityOptions
-import android.app.KeyguardManager
 import android.appwidget.AppWidgetManager
 import android.appwidget.AppWidgetProviderInfo
 import androidx.core.net.toUri
@@ -19,8 +20,6 @@ import android.app.WallpaperColors
 import android.app.WallpaperManager
 import android.content.Context
 import android.content.Intent
-import android.content.BroadcastReceiver
-import android.content.IntentFilter
 import android.os.Build
 import android.content.pm.LauncherApps
 import android.content.pm.ShortcutInfo
@@ -45,13 +44,15 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
-import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.isActive
 import androidx.activity.compose.setContent
 import com.hoisly.launcher.data.AppInfo
 import com.hoisly.launcher.island.NotificationBadgeFeed
@@ -69,8 +70,9 @@ import com.hoisly.launcher.ui.glass.WallpaperBlur
 import com.hoisly.launcher.ui.glass.isLiquidGlassReady
 import com.hoisly.launcher.ui.glass.resolveGlassMode
 import com.hoisly.launcher.ui.glass.LocalGlassStyle
+import com.hoisly.launcher.ui.home.AppTransitionPhase
+import com.hoisly.launcher.settings.OrientationLock
 import com.hoisly.launcher.ui.home.HomeScreen
-import com.hoisly.launcher.ui.lockscreen.HoislyLockScreen
 import com.hoisly.launcher.ui.home.LauncherActions
 import com.hoisly.launcher.ui.icon.BadgeSource
 import com.hoisly.launcher.ui.icon.IconLoader
@@ -88,21 +90,6 @@ import kotlin.math.roundToInt
 class MainActivity : ComponentActivity(), LauncherActions {
 
     private val vm: LauncherViewModel by viewModels()
-    private var showWakeLockScreen by mutableStateOf(false)
-    private var screenWasTurnedOff = false
-    private var screenReceiverRegistered = false
-    private val screenStateReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action == Intent.ACTION_SCREEN_OFF) {
-                screenWasTurnedOff = true
-                // Mark the launcher as allowed above the swipe keyguard before the display wakes.
-                // The system keyguard remains responsible for secure PIN/pattern/biometric auth.
-                if (vm.settings.state.value.showLockScreenAfterSleep) {
-                    setShowWhenLocked(true)
-                }
-            }
-        }
-    }
     private val launcherApps: LauncherApps by lazy { getSystemService(LauncherApps::class.java) }
 
     /** Photo widget waiting for the picker result; kept across process death. */
@@ -166,8 +153,20 @@ class MainActivity : ComponentActivity(), LauncherActions {
                 settings.badges.takeIf { it != BadgeStyle.Off }?.let { BadgeSource(badgeCounts, it) }
             }
             // Like iOS27L, the status bar makes room for the Edit/Done bar in edit mode.
-            LaunchedEffect(editMode) {
+            LaunchedEffect(editMode, settings.hideNavigationBar) {
                 applyStatusBarVisibility(hidden = editMode)
+            }
+            // UI Lab: keep the screen on and the allowed rotation follow the settings live.
+            LaunchedEffect(settings.keepScreenOn) {
+                if (settings.keepScreenOn) window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                else window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+            LaunchedEffect(settings.orientationLock) {
+                requestedOrientation = when (settings.orientationLock) {
+                    OrientationLock.Portrait -> android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                    OrientationLock.Auto -> android.content.pm.ActivityInfo.SCREEN_ORIENTATION_FULL_USER
+                    OrientationLock.Landscape -> android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                }
             }
             CompositionLocalProvider(
                 LocalSettingsState provides settings,
@@ -178,12 +177,7 @@ class MainActivity : ComponentActivity(), LauncherActions {
                 LocalGlassLight provides glassLight,
                 LocalAccent provides AccentColors.resolve(settings.dynamicColor, iconLoader.wallpaperColor),
             ) {
-                androidx.compose.foundation.layout.Box {
-                    HomeScreen(vm, actions = this@MainActivity)
-                    if (showWakeLockScreen && settings.showLockScreenAfterSleep) {
-                        HoislyLockScreen(onDismiss = { dismissHoislyLockScreen() }, onCamera = { openCameraFromLockScreen() })
-                    }
-                }
+                HomeScreen(vm, actions = this@MainActivity)
             }
         }
         WallpaperManager.getInstance(this)
@@ -229,81 +223,37 @@ class MainActivity : ComponentActivity(), LauncherActions {
         // Cheap when nothing changed; also picks up a freshly granted file access permission.
         vm.refreshWallpaper()
         vm.refreshWidgets()
-        if (screenWasTurnedOff) {
-            screenWasTurnedOff = false
-            if (vm.settings.state.value.showLockScreenAfterSleep) {
-                // Show Hoisly above the swipe-only keyguard as soon as the launcher resumes.
-                setShowWhenLocked(true)
-                showWakeLockScreen = true
-            } else {
-                showWakeLockScreen = false
-                setShowWhenLocked(false)
-            }
-        }
         if (homeIntents.resume()) vm.returnToHome.tryEmit(Unit)
         var closing = false
         var returning = false
-        if (leftHome) {
+        // Back in front after an app was started through the surface. onStop is not guaranteed to
+        // have run (the user went Home while the app was still opening, or the app was a dialog or
+        // translucent), and without this the full-screen surface would stay up as a blank colour
+        // screen until the start timeout.
+        val strandedSurface = appStarted && vm.appTransition.value?.phase == AppTransitionPhase.Opening
+        if (leftHome || strandedSurface) {
             leftHome = false
             returning = true
             closing = vm.beginAppClosing()
         }
-        // The surface shrinks into the icon; otherwise the icons zoom into place.
-        if (returning && !closing) vm.returnedHome.tryEmit(Unit)
-    }
-
-    /** The secure camera opens above the keyguard; devices without one get the normal camera. */
-    private fun openCameraFromLockScreen() {
-        val secure = Intent(android.provider.MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA_SECURE).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        runCatching { startActivity(secure) }.onFailure {
-            runCatching {
-                startActivity(Intent(android.provider.MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-            }
+        // Back in front because the Hoisly lock screen was unlocked: Home plays the second half of the unlock
+        // animation. Otherwise the surface shrinks into the icon, or the icons zoom into place.
+        if (com.hoisly.launcher.lockscreen.UnlockHandoff.consume()) {
+            vm.pendingUnlock = true
+            vm.unlockedHome.tryEmit(Unit)
+        } else if (returning && !closing) {
+            vm.returnedHome.tryEmit(Unit)
         }
-    }
-
-    /**
-     * Dismiss the decorative Hoisly surface, then ask Android to dismiss its own keyguard.
-     * On swipe-only devices this completes without credentials; secure keyguards still require
-     * the system's normal PIN, pattern, password, or biometric flow.
-     */
-    private fun dismissHoislyLockScreen() {
-        val keyguardManager = getSystemService(KeyguardManager::class.java)
-        keyguardManager.requestDismissKeyguard(this, object : KeyguardManager.KeyguardDismissCallback() {
-            override fun onDismissSucceeded() {
-                showWakeLockScreen = false
-                setShowWhenLocked(false)
-            }
-
-            override fun onDismissCancelled() {
-                showWakeLockScreen = false
-                setShowWhenLocked(false)
-            }
-
-            override fun onDismissError() {
-                showWakeLockScreen = false
-                setShowWhenLocked(false)
-            }
-        })
     }
 
     override fun onStart() {
         super.onStart()
-        if (!screenReceiverRegistered) {
-            val filter = IntentFilter(Intent.ACTION_SCREEN_OFF)
-            ContextCompat.registerReceiver(this, screenStateReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
-            screenReceiverRegistered = true
-        }
         // Widgets of other apps only update while their host listens.
         vm.appWidgets.startListening()
     }
 
     override fun onStop() {
         super.onStop()
-        if (screenReceiverRegistered) {
-            runCatching { unregisterReceiver(screenStateReceiver) }
-            screenReceiverRegistered = false
-        }
         vm.appWidgets.stopListening()
         leftHome = true
         homeIntents.stop()
@@ -314,6 +264,9 @@ class MainActivity : ComponentActivity(), LauncherActions {
         controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         if (hidden) controller.hide(WindowInsetsCompat.Type.statusBars())
         else controller.show(WindowInsetsCompat.Type.statusBars())
+        // UI Lab: the navigation bar can be tucked away too; a swipe from the edge shows it for a moment.
+        if (vm.settings.state.value.hideNavigationBar) controller.hide(WindowInsetsCompat.Type.navigationBars())
+        else controller.show(WindowInsetsCompat.Type.navigationBars())
     }
 
 
@@ -326,6 +279,7 @@ class MainActivity : ComponentActivity(), LauncherActions {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        setIntent(intent)
         val isHome = intent.action == Intent.ACTION_MAIN && intent.hasCategory(Intent.CATEGORY_HOME)
         // React only when Home is pressed while the home screen is already showing, like iOS:
         // returning from an app keeps the page you left. The activity is paused during
@@ -361,15 +315,24 @@ class MainActivity : ComponentActivity(), LauncherActions {
     }
 
     override fun launch(app: AppInfo, bounds: Rect) {
-        // A surface is still growing or shrinking: ignore the extra tap.
-        if (vm.appTransition.value != null) return
+        // A surface is already running. While the app behind it has not started yet (or the
+        // surface is shrinking back), another icon may be tapped: the running launch is cancelled
+        // and the new icon animates instead. Once an app really started, extra taps are ignored.
+        val running = vm.appTransition.value
+        if (running != null) {
+            val openingNotStarted = running.phase == AppTransitionPhase.Opening && launchJob?.isActive == true && !appStarted
+            val closing = running.phase == AppTransitionPhase.Closing
+            if (!openingNotStarted && !closing) return
+            if (openingNotStarted && app.key == launchTargetKey) return
+        }
         vm.launchStats.recordLaunch(app.key)
         val source = bounds.toAndroidRect()
         val animate = vm.settings.state.value.openCloseAnimation
         if (animate && !bounds.isEmpty && animatorScale() > 0f) {
-            launchThroughSurface(app, bounds, source)
+            launchThroughSurface(app, bounds, source, replace = running != null)
             return
         }
+        if (running != null) return
         // If there is no icon rectangle (for example a search command), do not ask Android
         // to run its own scale-up animation. Icon launches use the launcher-drawn surface below;
         // launches without an origin should simply appear without a second system animation.
@@ -379,25 +342,55 @@ class MainActivity : ComponentActivity(), LauncherActions {
         startApp(app, source, options)
     }
 
+    private var launchJob: Job? = null
+    private var appStarted = false
+    private var launchTargetKey: String? = null
+
     /**
      * The icon grows into a rounded surface that fills the screen while the home screen blurs;
      * the app starts shortly before it is full and fades in over it. Returning shrinks the
      * surface back into the icon ([onResume]).
      */
-    private fun launchThroughSurface(app: AppInfo, bounds: Rect, source: android.graphics.Rect) {
-        vm.beginAppTransition(bounds, icons.cached(app, iconSizePx))
-        lifecycleScope.launch {
-            delay((Motion.APP_LEAD_MS * animatorScale()).toLong())
-            // The icon-origin surface is the only opening animation. Explicitly disable
-            // the app-window transition (0, 0) so Android cannot add a second animation on top.
-            // The solid-color splash style also prevents a centered app icon from scaling/fading.
+    private fun launchThroughSurface(app: AppInfo, bounds: Rect, source: android.graphics.Rect, replace: Boolean = false) {
+        // Cancel a previous pending launch before loading the next icon.
+        launchJob?.cancel()
+        appStarted = false
+        launchTargetKey = app.key
+        launchJob = lifecycleScope.launch {
+            // cached() is intentionally non-blocking and may return null for an icon that has
+            // never been drawn. Starting the surface with that null icon painted a black card.
+            // Resolve the real icon first; keep Home visible while it loads.
+            val icon = try {
+                icons.load(app, iconSizePx)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            }
+            if (!isActive) return@launch
+
             val options = ActivityOptions.makeCustomAnimation(this@MainActivity, 0, 0)
                 .withoutSplashAnimation()
                 .toBundle()
+
+            // Never show a blank/black transition if the icon cannot be resolved. Launch normally.
+            if (icon == null) {
+                if (startApp(app, source, options)) appStarted = true
+                return@launch
+            }
+
+            if (replace) vm.switchAppTransition(bounds, icon) else vm.beginAppTransition(bounds, icon)
+            // Start the app once the surface has (almost) filled the screen, so the app window never appears
+            // over a half-grown card. The timeout only matters if Home draws no surface at all.
+            val surfaceId = vm.appTransition.value?.id ?: 0L
+            withTimeoutOrNull(com.hoisly.launcher.ui.home.SignatureMotion.durationMs(com.hoisly.launcher.ui.home.SignatureMotion.OPEN_MS, 0) + 900L) { vm.appSurfaceNearFull.first { it == surfaceId } }
+            // The icon-origin surface is the only opening animation. Explicitly disable
+            // the app-window transition (0, 0) so Android cannot add a second animation on top.
             if (!startApp(app, source, options)) {
                 vm.beginAppClosing()
                 return@launch
             }
+            appStarted = true
             // Still in front after this long: the app did not open, so the surface goes home again.
             delay(Motion.APP_START_TIMEOUT_MS)
             if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) vm.beginAppClosing()
@@ -483,6 +476,44 @@ class MainActivity : ComponentActivity(), LauncherActions {
         startActivity(Intent(this, SettingsActivity::class.java).putExtra(SettingsActivity.EXTRA_ROUTE, SettingsActivity.ROUTE_WEATHER))
     }
 
+    override fun openGallery() {
+        // Try the system "gallery" category first (every gallery app declares it), then the
+        // well-known gallery apps, then the media viewer: the first one that opens wins.
+        val attempts = listOf<() -> Intent?>(
+            { Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_GALLERY) },
+            { packageManager.getLaunchIntentForPackage("com.google.android.apps.photos") },
+            { packageManager.getLaunchIntentForPackage("com.google.android.gallery3d") },
+            { packageManager.getLaunchIntentForPackage("com.sec.android.gallery3d") },
+            { packageManager.getLaunchIntentForPackage("com.miui.gallery") },
+            { packageManager.getLaunchIntentForPackage("com.coloros.gallery3d") },
+            { packageManager.getLaunchIntentForPackage("com.oplus.gallery") },
+            { packageManager.getLaunchIntentForPackage("com.android.gallery3d") },
+            { Intent(Intent.ACTION_VIEW).setType("image/*") },
+        )
+        for (attempt in attempts) {
+            val intent = runCatching { attempt() }.getOrNull() ?: continue
+            val opened = runCatching {
+                startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            }.isSuccess
+            if (opened) return
+        }
+    }
+
+    override fun openWidgetPhoto(widgetId: String) {
+        // Open the widget's own photo in the gallery/viewer: no searching in the gallery afterwards.
+        val file = com.hoisly.launcher.data.WidgetPhotos.file(this, widgetId)
+        if (!file.exists()) return pickWidgetPhoto(widgetId)
+        val opened = runCatching {
+            val uri = androidx.core.content.FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+            val view = Intent(Intent.ACTION_VIEW)
+                .setDataAndType(uri, "image/jpeg")
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            view.clipData = android.content.ClipData.newRawUri("photo", uri)
+            startActivity(view)
+        }.isSuccess
+        if (!opened) openGallery()
+    }
+
     override fun pickWidgetPhoto(widgetId: String) {
         pendingPhotoWidget = widgetId
         pickPhoto.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
@@ -547,7 +578,7 @@ class MainActivity : ComponentActivity(), LauncherActions {
 
     // endregion
 
-    private companion object {
+    companion object {
         const val REQUEST_CONFIGURE_WIDGET = 41
         const val KEY_PENDING_PHOTO = "pending_photo_widget"
     }

@@ -251,21 +251,30 @@ private fun CompactContentBody(act: Act, s: IslandSettings, wideWidth: Dp) {
         }
 
         is Act.ChronoA -> {
-            val now = rememberWallNow(1_000, active = act.c.pausedMs == null)
-            // Запись экрана — красная, как на iPhone; таймеры и секундомеры Часов — оранжевые
             val recording = act.c.isRecording
-            val tint = if (recording) Tints.Red else Tints.Orange
+            val now = rememberWallNow(1_000, active = !recording && act.c.pausedMs == null)
+            val tint = if (recording) RecordingOrange else Tints.Orange
             CompactRow(h, gap, side * 1.4f,
+                // The recording pill is only a dot, so it keeps the same compact width as every other
+                // activity instead of the old fixed 250.dp (which read as a long black bar on narrower
+                // screens, not the small iPhone-style pill it was supposed to match).
+                widthOverride = null,
                 left = {
-                    when {
-                        act.c.recordingKind == RecordingKind.VOICE -> Equalizer(tint, act.c.pausedMs == null, s.liveEqualizer,
-                            Modifier.size(h * 0.62f, h * 0.42f).semantics { contentDescription = RecordingKind.VOICE.title }, bars = 5)
-                        recording -> Icon(act.c.recordingKind!!.icon, act.c.recordingKind.title, tint = tint, modifier = Modifier.size(icon))
-                        act.c.pausedMs != null -> Icon(Ios.pause, null, tint = tint, modifier = Modifier.size(icon))
-                        else -> AppIcon(act.c.icon, h * 0.56f, Ios.timer, tint)
+                    if (recording) {
+                        // Recording indicator: a deep reddish-orange dot on the LEFT, like the iOS recording
+                        // indicator. No elapsed seconds are shown for recording activities.
+                        GlowDot(RecordingOrange, h * 0.24f, !s.reduceEffects && act.c.pausedMs == null)
+                    } else if (act.c.pausedMs != null) {
+                        Icon(Ios.pause, null, tint = tint, modifier = Modifier.size(icon))
+                    } else {
+                        AppIcon(act.c.icon, h * 0.56f, Ios.timer, tint)
                     }
                 },
-                right = { TimeText(formatDuration(act.c.elapsed(now)), tint, 18, FontWeight.Bold.island) },
+                right = {
+                    if (!recording) {
+                        TimeText(formatDuration(act.c.elapsed(now)), tint, 18, FontWeight.Bold.island)
+                    }
+                },
             )
         }
 
@@ -303,16 +312,13 @@ private fun CompactContentBody(act: Act, s: IslandSettings, wideWidth: Dp) {
             },
         )
 
-        is Act.ChargingA -> CompactRow(h, gap, side * 1.6f,
-            left = { Icon(Ios.flash, null, tint = Tints.Green, modifier = Modifier.size(icon)) },
-            right = {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    TimeText("${act.b.level}%", Tints.Green, 15)
-                    Spacer(Modifier.width(5.dp))
-                    if (!s.batteryPercentOnly) BatteryGlyph(act.b.level, Tints.Green, Modifier.size(h * 0.6f, h * 0.3f))
-                }
-            },
-        )
+        is Act.ChargingA -> Box(
+            Modifier.width(s.width.dp + s.activeWidth.dp).height(h).padding(end = h * 0.30f),
+            contentAlignment = Alignment.CenterEnd,
+        ) {
+            // Charging is a tiny green confirmation dot on the right, not a permanent bolt.
+            GlowDot(Tints.Green, h * 0.14f, !s.reduceEffects)
+        }
 
         is Act.LiveA -> LiveCompact(act.l, s)
 
@@ -335,6 +341,9 @@ private fun CompactContentBody(act: Act, s: IslandSettings, wideWidth: Dp) {
 private fun TimeText(text: String, color: Color, size: Int = 16, weight: FontWeight = FontWeight.SemiBold.island) {
     Text(text, color = color, fontSize = size.sp, style = Digits.copy(fontWeight = weight), maxLines = 1, softWrap = false)
 }
+
+/** Deep reddish orange of the recording dot. */
+private val RecordingOrange = Color(0xFFE53935)
 
 /** Мягко светящаяся точка — признак того, что фонарик горит. Свечение только перерисовывается. */
 @Composable
@@ -364,10 +373,12 @@ fun CompactRow(
     left: @Composable BoxScope.() -> Unit,
     right: @Composable BoxScope.() -> Unit,
     shrink: Boolean = true,
+    widthOverride: Dp? = null,
 ) {
-    // Капсула с активностью шире спокойной на «Ширину с активностью»; длинный текст раздвинет её сам
+    // Капсула с активностью шире спокойной на «Ширину с активностью»; длинный текст раздвинет её сам.
+    // Screen recording uses a dedicated wider pill, matching the iPhone recording state.
     val st = SettingsRepo.state.collectAsState().value
-    val baseWidth = st.width.dp + st.activeWidth.dp
+    val baseWidth = widthOverride ?: (st.width.dp + st.activeWidth.dp)
     val density = LocalDensity.current
     SubcomposeLayout { _ ->
         val hPx = h.roundToPx()

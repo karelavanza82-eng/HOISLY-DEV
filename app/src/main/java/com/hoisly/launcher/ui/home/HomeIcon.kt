@@ -18,7 +18,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.BlurEffect
+import androidx.compose.ui.graphics.TileMode
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -67,14 +70,28 @@ fun HomeIcon(
     hidden: Boolean = false,
     mergeTarget: Boolean = false,
     labelModifier: Modifier = Modifier,
+    /** Unlock cascade: see [UnlockMotion.rowDelay] - 0 (default) plays no unlock motion on this icon. */
+    unlockActive: Boolean = false,
+    unlockRow: Int = 0,
+    unlockDelay: Float? = null,
+    unlockProgress: Float = 1f,
 ) {
     if (entry is PlaceholderEntry || entry is PageWidgetEntry) return
     val haptic = launcherHaptics()
+    val density = LocalDensity.current.density
     var bounds by remember { mutableStateOf(Rect.Zero) }
     var columnOrigin by remember { mutableStateOf(Offset.Zero) }
     var pressed by remember { mutableStateOf(false) }
     val currentEntry by rememberUpdatedState(entry)
     val currentCallbacks by rememberUpdatedState(callbacks)
+    // Bounds this icon was tapped with. While the launch surface runs from exactly these bounds, the surface
+    // paints the icon, so this copy is hidden: never two icons, and no gap if another icon is tapped meanwhile.
+    var tappedBounds by remember { mutableStateOf<Rect?>(null) }
+    val launchSource = LocalLaunchSourceBounds.current
+    val tapAndLaunch = { e: HomeEntry, b: Rect ->
+        if (e is AppEntry) tappedBounds = b
+        currentCallbacks.onTap(e, b)
+    }
 
     // Keyed on the mode so the gesture handler restarts when edit mode toggles.
     val gestures = if (editMode) {
@@ -86,7 +103,7 @@ fun HomeIcon(
                     val event = awaitPointerEvent()
                     val change = event.changes.firstOrNull { it.id == down.id } ?: break
                     if (!change.pressed) {
-                        currentCallbacks.onTap(currentEntry, bounds)
+                        tapAndLaunch(currentEntry, bounds)
                         break
                     }
                     if ((change.position - start).getDistance() > viewConfiguration.touchSlop) {
@@ -106,7 +123,7 @@ fun HomeIcon(
                     tryAwaitRelease()
                     pressed = false
                 },
-                onTap = { currentCallbacks.onTap(currentEntry, bounds) },
+                onTap = { tapAndLaunch(currentEntry, bounds) },
                 onLongPress = { position ->
                     haptic.performHapticFeedback(Haptics.Lift)
                     currentCallbacks.onLongPress(currentEntry, bounds, columnOrigin + position)
@@ -119,7 +136,22 @@ fun HomeIcon(
         modifier
             .width(slot.width)
             .onGloballyPositioned { columnOrigin = it.boundsInWindow().topLeft }
-            .graphicsLayer { alpha = if (hidden) 0f else 1f }
+            .graphicsLayer {
+                val source = launchSource.value
+                if (unlockActive) {
+                    val fx = UnlockMotion.homeFx(unlockProgress, unlockDelay ?: UnlockMotion.rowDelay(unlockRow))
+                    alpha = if (hidden || (source != null && source == tappedBounds)) 0f else fx.contentAlpha
+                    scaleX = fx.contentScale
+                    scaleY = fx.contentScale
+                    translationY = fx.contentTranslationYDp * density
+                    val blurPx = fx.contentBlurDp * density
+                    renderEffect = if (blurPx > 0.5f) BlurEffect(blurPx, blurPx, TileMode.Decal) else null
+                } else {
+                    alpha = if (hidden || (source != null && source == tappedBounds)) 0f else 1f
+                    translationY = 0f
+                    renderEffect = null
+                }
+            }
             .jiggle(editMode, jiggleSeed)
             .then(gestures),
         horizontalAlignment = Alignment.CenterHorizontally,

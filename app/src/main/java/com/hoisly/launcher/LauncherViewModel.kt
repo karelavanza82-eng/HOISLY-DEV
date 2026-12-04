@@ -50,7 +50,6 @@ import com.hoisly.launcher.data.addToHome
 import com.hoisly.launcher.data.syncedWith
 import com.hoisly.launcher.data.visibleApps
 import com.hoisly.launcher.data.LayoutStore
-import com.hoisly.launcher.data.HomeSetupStore
 import com.hoisly.launcher.data.removeFromHome
 import com.hoisly.launcher.data.buildHomeLayout
 import com.hoisly.launcher.data.move
@@ -105,9 +104,6 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
     val settings: LauncherSettings = LauncherSettings.get(app)
     private val layoutRepository = LayoutRepository.get(app)
     private val store: LayoutStore = layoutRepository.store
-    private val homeSetupStore = HomeSetupStore(app)
-    val homeSetups: MutableStateFlow<List<HomeSetupStore.Setup>> = MutableStateFlow(homeSetupStore.all(store.legacyGrid()))
-    val homeSetupDialog: MutableStateFlow<Boolean> = MutableStateFlow(false)
 
     /** The persisted arrangement; null until loaded. Always normalized for the current grid size. */
     private val layout: StateFlow<LayoutData?> = layoutRepository.layout
@@ -166,9 +162,33 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
     val appTransition: MutableStateFlow<AppTransition?> = MutableStateFlow(null)
     private var appTransitionIds: Long = 0
 
+    /**
+     * Id of the opening surface that has (almost) covered the screen. The app is started only then, so its
+     * window can never pop over a half-grown card (that was the visible "skip" at the end of the animation).
+     */
+    val appSurfaceNearFull: MutableStateFlow<Long> = MutableStateFlow(0L)
+
     /** Starts the surface growing out of the icon at [bounds] (window pixels). */
     fun beginAppTransition(bounds: Rect, icon: ImageBitmap?) {
         appTransition.value = AppTransition(++appTransitionIds, AppTransitionPhase.Opening, bounds, icon, iconSurfaceColor(icon))
+    }
+
+    /** The surface of an app that was cancelled by tapping another icon: it shrinks away quickly. */
+    val appTransitionOut: MutableStateFlow<AppTransition?> = MutableStateFlow(null)
+
+    /**
+     * Another icon was tapped while a surface was still running: the running one is cancelled
+     * (its app never starts) and shrinks away next to the new one growing out of [bounds].
+     */
+    fun switchAppTransition(bounds: Rect, icon: ImageBitmap?) {
+        val old = appTransition.value
+        appTransitionOut.value = old?.copy(id = ++appTransitionIds, phase = AppTransitionPhase.Closing)
+        appTransition.value = AppTransition(++appTransitionIds, AppTransitionPhase.Opening, bounds, icon, iconSurfaceColor(icon))
+    }
+
+    /** Removes the cancelled surface once it finished shrinking; a newer one stays. */
+    fun endOutgoing(id: Long) {
+        if (appTransitionOut.value?.id == id) appTransitionOut.value = null
     }
 
     /** Turns an opening surface into a closing one. `false` if no app was opened through the surface. */
@@ -188,6 +208,12 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Existing visual resume event, independent of Home command dispatch. */
     val returnedHome: MutableSharedFlow<Unit> = MutableSharedFlow(extraBufferCapacity = 1)
+
+    /** Home was revealed by unlocking the Hoisly lock screen: play the Home half of the unlock animation. */
+    val unlockedHome: MutableSharedFlow<Unit> = MutableSharedFlow(extraBufferCapacity = 1)
+
+    /** Same cue for a Home that was not composed yet when the unlock happened; consumed once by HomeScreen. */
+    @Volatile var pendingUnlock: Boolean = false
 
     /** Emits when Home is pressed while already on the home screen: close the top state or execute RepeatHome. */
     val homePressed: MutableSharedFlow<Unit> = MutableSharedFlow(extraBufferCapacity = 1)
@@ -328,45 +354,6 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
     fun removeFromHome(app: AppInfo) {
         removeRequest.value = null
         writer.arrange { it.removeFromHome(app.key, dockCapacity) }
-    }
-
-    /** Opens the local Home Screen setup manager from the edit menu. */
-    fun openHomeSetups() {
-        homeSetupDialog.value = true
-        refreshHomeSetups()
-    }
-
-    fun closeHomeSetups() { homeSetupDialog.value = false }
-
-    private fun refreshHomeSetups() {
-        viewModelScope.launch(Dispatchers.IO) {
-            val saved = homeSetupStore.all(store.legacyGrid())
-            homeSetups.value = saved
-        }
-    }
-
-    /** Saves the current pages, folders, dock, widgets and grid privately inside Hoisly. */
-    fun saveHomeSetup(name: String) {
-        val current = layout.value ?: return
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching { homeSetupStore.save(name, current, store.legacyGrid()) }
-                .onSuccess { homeSetups.value = it }
-        }
-    }
-
-    /** Applies a saved arrangement in one layout update; no JSON download or import is needed. */
-    fun applyHomeSetup(id: String) {
-        // Applying a saved snapshot is a restore operation, not a user rearrangement.
-        // It must remain available even when ordinary layout editing is locked.
-        val setup = homeSetups.value.firstOrNull { it.id == id } ?: return
-        writer.sync { setup.layout }
-        homeSetupDialog.value = false
-    }
-
-    fun deleteHomeSetup(id: String) {
-        viewModelScope.launch(Dispatchers.IO) {
-            homeSetups.value = homeSetupStore.delete(id, store.legacyGrid())
-        }
     }
 
     /** Removes every truly empty Home Screen page while always keeping at least one page. */

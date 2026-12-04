@@ -103,6 +103,8 @@ internal fun PageContent(
     gesturesEnabled: Boolean,
     onAction: (HomeAction) -> Unit,
     modifier: Modifier = Modifier,
+    unlockActive: Boolean = false,
+    unlockProgress: Float = 1f,
 ) {
     val density = LocalDensity.current
     val haptic = launcherHaptics()
@@ -179,6 +181,15 @@ internal fun PageContent(
                     draggable = true,
                     hidden = entry.id == liftedId,
                     mergeTarget = drag.mergeArmed && drag.mergeCandidate == entry.id,
+                    unlockActive = unlockActive,
+                    unlockRow = grid.rowOf(cells[entry.id] ?: 0),
+                    unlockDelay = UnlockMotion.centerOutDelay(
+                        grid.rowOf(cells[entry.id] ?: 0),
+                        grid.columnOf(cells[entry.id] ?: 0),
+                        grid.rows,
+                        grid.columns,
+                    ),
+                    unlockProgress = unlockProgress,
                 )
             } else {
                 HomeIcon(
@@ -189,6 +200,15 @@ internal fun PageContent(
                     callbacks = callbacks,
                     hidden = entry.id == liftedId,
                     mergeTarget = drag.mergeArmed && drag.mergeCandidate == entry.id,
+                    unlockActive = unlockActive,
+                    unlockRow = grid.rowOf(cells[entry.id] ?: 0),
+                    unlockDelay = UnlockMotion.centerOutDelay(
+                        grid.rowOf(cells[entry.id] ?: 0),
+                        grid.columnOf(cells[entry.id] ?: 0),
+                        grid.rows,
+                        grid.columns,
+                    ),
+                    unlockProgress = unlockProgress,
                 )
             }
         }

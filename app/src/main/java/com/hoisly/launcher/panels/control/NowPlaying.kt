@@ -19,7 +19,10 @@ class NowPlaying(
     private val controller: MediaController,
     /** Package of the player app (Spotify, YouTube Music...). */
     val packageName: String = controller.packageName,
+    val durationMs: Long = controller.metadata?.getLong(MediaMetadata.METADATA_KEY_DURATION) ?: 0L,
 ) {
+    fun positionMs(): Long = controller.playbackState?.position?.coerceAtLeast(0L) ?: 0L
+
     fun playPause() = if (playing) controller.transportControls.pause() else controller.transportControls.play()
     fun next() = controller.transportControls.skipToNext()
     fun previous() = controller.transportControls.skipToPrevious()
@@ -55,7 +58,8 @@ fun readNowPlaying(context: Context): NowPlaying? {
         ?: sessions.firstOrNull() ?: return null
     val metadata = controller.metadata ?: return null
     val title = metadata.getString(MediaMetadata.METADATA_KEY_TITLE) ?: return null
-    val art = metadata.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART) ?: metadata.getBitmap(MediaMetadata.METADATA_KEY_ART)
+    val art = com.hoisly.launcher.controlcenter.MediaArt.embedded(metadata)
+        ?: com.hoisly.launcher.controlcenter.MediaArt.remote(metadata) { }
     return NowPlaying(
         title = title,
         artist = metadata.getString(MediaMetadata.METADATA_KEY_ARTIST),

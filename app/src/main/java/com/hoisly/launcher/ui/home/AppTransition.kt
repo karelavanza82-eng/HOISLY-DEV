@@ -2,36 +2,44 @@ package com.hoisly.launcher.ui.home
 
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.AnimationVector1D
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.Easing
 import androidx.compose.animation.core.tween
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.State
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.geometry.RoundRect
-import androidx.compose.ui.geometry.lerp as lerpRect
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.clipPath
-import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.util.lerp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.hoisly.launcher.LauncherViewModel
 import com.hoisly.launcher.ui.theme.Motion
-import kotlin.math.PI
-import kotlin.math.cos
 import kotlin.math.roundToInt
-import kotlin.math.sin
 
 
 enum class AppTransitionPhase { Opening, Closing }
@@ -55,199 +63,175 @@ fun iconSurfaceColor(icon: ImageBitmap?): Color {
     }.getOrDefault(Color.Black)
 }
 
+/**
+ * Window-pixel bounds of the icon whose app is currently opening/closing through the surface, or `null`.
+ * The tapped [HomeIcon] hides itself while its own icon is painted by the surface, so only one copy of the
+ * icon exists at any frame (no double icon, no ghost left at the origin).
+ */
+val LocalLaunchSourceBounds = compositionLocalOf<State<Rect?>> { NoLaunchSource }
+private val NoLaunchSource: State<Rect?> = mutableStateOf(null)
+
+/**
+ * HOISLY SIGNATURE — the single app open/close animation.
+ *
+ * Mirrors the reference recording: the tapped icon leaves its own spot on a curved path (quadratic Bezier,
+ * vertical first, horizontal later), dips slightly, then swells into a softly tilted rounded card that
+ * settles into the full screen. Position, size, corner radius and tilt are all driven by the one progress
+ * value, so it is a single continuous motion that can be played backwards for closing.
+ */
+object SignatureMotion {
+    /** Duration at the default speed setting (30%). The speed setting only stretches or shrinks this, never the shape. */
+    const val OPEN_MS = 600
+    const val CLOSE_MS = 600
+    const val DEFAULT_SPEED_PERCENT = 30
+
+    private fun speedFactor(percent: Int): Float = 1.35f - percent.coerceIn(0, 100) / 100f * 0.7f
+
+    /** [baseMs] scaled by the animation-speed setting: 30% -> baseMs, 100% -> about half, 0% -> about 1.2x. */
+    fun durationMs(baseMs: Int, speedPercent: Int): Int =
+        (baseMs * speedFactor(speedPercent) / speedFactor(DEFAULT_SPEED_PERCENT)).roundToInt().coerceAtLeast(1)
+    /** Largest tilt of the card, in degrees, reached around the middle of the motion. */
+    const val MAX_TILT_DEG = 5.5f
+    /** How much the icon shrinks right after the tap before it swells (fraction of its size). */
+    const val DIP = 0.14f
+    /** Size lags position (exponent > 1), so the icon travels a little before the card swells. */
+    const val SIZE_LAG = 1.3f
+
+    /** Created once. Keeps moving until the very last frame (no long dead tail), so nothing "skips" at the end. */
+    val openEasing: Easing = CubicBezierEasing(0.40f, 0f, 0.20f, 1f)
+    val closeEasing: Easing = CubicBezierEasing(0.40f, 0f, 0.20f, 1f)
+}
+
 @Composable
 fun AppTransitionOverlay(vm: LauncherViewModel, progress: Animatable<Float, AnimationVector1D>) {
     val current by vm.appTransition.collectAsStateWithLifecycle()
-    val settings by vm.settings.state.collectAsStateWithLifecycle()
     val transition = current
-    val style = settings.appAnimationStyle
-    val speedFactor = (1.35f - settings.animationSpeedPercent.coerceIn(0, 100) / 100f * 0.7f).coerceIn(0.55f, 1.35f)
+    val outgoing by vm.appTransitionOut.collectAsStateWithLifecycle()
+    // Surface of an app cancelled by tapping another icon: shrinks away while the new one grows.
+    val outProgress = remember { Animatable(0f) }
+    // The shrink of a cancelled surface runs in its own scope. Inside the effect below it was
+    // cancelled whenever the transition changed again (a new tap, or the app closing), so
+    // endOutgoing never ran and a half-grown coloured surface stayed on screen.
+    val outScope = rememberCoroutineScope()
+    val outJob = remember { arrayOfNulls<Job>(1) }
+    // The canvas is not necessarily at window (0,0); icon bounds are window pixels.
+    var canvasOrigin by remember { mutableStateOf(Offset.Zero) }
 
-    LaunchedEffect(transition?.id, transition?.phase, style, speedFactor) {
+    LaunchedEffect(transition?.id, transition?.phase) {
         val t = transition ?: return@LaunchedEffect
-        val base = when (style) {
-            "IOS27" -> 650
-            "AURA" -> 520
-            "SHUTTER" -> 500
-            "ORBIT" -> 620
-            "ANTICIPATE" -> 480
-            "SCAN" -> 520
-            "MIST" -> 580
-            else -> Motion.APP_OPEN_MS
-        }
-        val duration = if (style == "HOISLY") Motion.APP_OPEN_MS else (base * speedFactor).roundToInt().coerceAtLeast(1)
-        val closeDuration = if (style == "HOISLY") Motion.APP_CLOSE_MS else (duration * 0.86f).roundToInt().coerceAtLeast(1)
-        val easing = when (style) {
-            "IOS27", "ANTICIPATE" -> LaunchiiAppMotion.spring(duration.toLong())
-            "SHUTTER" -> androidx.compose.animation.core.LinearOutSlowInEasing
-            "ORBIT" -> androidx.compose.animation.core.FastOutSlowInEasing
-            "AURA", "SCAN", "MIST" -> androidx.compose.animation.core.CubicBezierEasing(0.2f, 0f, 0f, 1f)
-            else -> Motion.IosEasing
-        }
+        val speed = vm.settings.state.value.animationSpeedPercent
+        val duration = SignatureMotion.durationMs(SignatureMotion.OPEN_MS, speed)
+        val closeDuration = SignatureMotion.durationMs(SignatureMotion.CLOSE_MS, speed)
         when (t.phase) {
             AppTransitionPhase.Opening -> {
+                val out = vm.appTransitionOut.value
+                if (out != null) {
+                    // Hand the half-grown surface of the cancelled app over to the outgoing layer.
+                    outJob[0]?.cancel()
+                    outProgress.snapTo(progress.value)
+                    outJob[0] = outScope.launch {
+                        outProgress.animateTo(0f, tween(SignatureMotion.durationMs(170, speed)))
+                        vm.endOutgoing(out.id)
+                    }
+                }
                 progress.snapTo(0f)
-                progress.animateTo(1f, tween(duration, easing = easing))
+                progress.animateTo(1f, tween(duration, easing = SignatureMotion.openEasing))
+                // The card now covers the screen completely: only now may the app window appear.
+                vm.appSurfaceNearFull.value = t.id
             }
             AppTransitionPhase.Closing -> {
-                progress.animateTo(0f, tween(closeDuration, easing = easing))
+                progress.animateTo(0f, tween(closeDuration, easing = SignatureMotion.closeEasing))
                 vm.endAppTransition(t.id)
             }
         }
     }
 
-    if (transition == null) return
-    Canvas(Modifier.fillMaxSize()) {
-        drawAppTransitionVisual(style, transition.bounds, transition.icon, transition.color, progress.value)
+    val out = outgoing
+    if (transition == null && out == null) return
+    // Draw-only canvas without pointer handlers: touches reach the launcher underneath at all times.
+    Canvas(Modifier.fillMaxSize().onGloballyPositioned { canvasOrigin = it.positionInWindow() }) {
+        if (out != null) drawHoislySignature(out.bounds, out.icon, out.color, outProgress.value, canvasOrigin)
+        if (transition != null) drawHoislySignature(transition.bounds, transition.icon, transition.color, progress.value, canvasOrigin)
     }
 }
 
-/** Shared renderer used by the live launcher transition and the animated style preview. */
-fun DrawScope.drawAppTransitionVisual(style: String, bounds: Rect, icon: ImageBitmap?, color: Color, progress: Float) {
-    when (style) {
-        "IOS27" -> drawLaunchiiZoom(bounds, icon, color, progress)
-        "AURA" -> drawAura(bounds, color, progress)
-        "SHUTTER" -> drawShutter(bounds, color, progress)
-        "ORBIT" -> drawOrbit(bounds, color, progress)
-        "ANTICIPATE" -> drawAnticipate(bounds, color, progress)
-        "SCAN" -> drawScan(bounds, color, progress)
-        "MIST" -> drawMist(bounds, color, progress)
-        else -> drawHoislySurface(bounds, icon, color, progress)
-    }
+private fun smooth(x: Float): Float {
+    val t = x.coerceIn(0f, 1f)
+    return t * t * (3f - 2f * t)
 }
 
-/** Existing Hoisly surface animation, unchanged for Default Hoisly. */
-private fun DrawScope.drawHoislySurface(bounds: Rect, icon: ImageBitmap?, color: Color, progress: Float) {
-    val p = progress.coerceIn(0f, 1f)
-    val rect = lerpRect(bounds, Rect(Offset.Zero, size), p)
-    val corner = lerp(bounds.width * 0.2237f, Motion.APP_WINDOW_CORNER_DP * density, p)
-    drawRoundRect(color.copy(alpha = (p * 5f).coerceIn(0f, 1f)), rect.topLeft, rect.size, CornerRadius(corner))
-    icon ?: return
-    val side = lerp(bounds.width, bounds.width * 1.25f, p)
-    val center = rect.center
-    drawImage(icon, dstOffset = androidx.compose.ui.unit.IntOffset((center.x - side / 2f).roundToInt(), (center.y - side / 2f).roundToInt()),
-        dstSize = androidx.compose.ui.unit.IntSize(side.roundToInt(), side.roundToInt()), alpha = (1f - p * 2.5f).coerceIn(0f, 1f))
-}
+/**
+ * Draws HOISLY SIGNATURE at [progress] (0 = exactly on the icon, 1 = full screen).
+ * [bounds] is in window pixels, [origin] is the window position of this draw area.
+ */
+fun DrawScope.drawHoislySignature(
+    bounds: Rect,
+    icon: ImageBitmap?,
+    color: Color,
+    progress: Float,
+    origin: Offset = Offset.Zero,
+) {
+    val pr = progress.coerceIn(0f, 1.03f)   // keeps the spring's tiny overshoot
+    val pc = pr.coerceIn(0f, 1f)
+    val screenW = size.width
+    val screenH = size.height
+    val w0 = bounds.width
+    val h0 = bounds.height
+    if (w0 <= 0f || h0 <= 0f) return
+    val c0x = bounds.center.x - origin.x
+    val c0y = bounds.center.y - origin.y
+    val c1x = screenW / 2f
+    val c1y = screenH / 2f
 
-/** Launchii Zoom In adapted to Hoisly's own icon and home-screen coordinates. */
-private fun DrawScope.drawLaunchiiZoom(bounds: Rect, icon: ImageBitmap?, color: Color, progress: Float) {
-    val p = progress.coerceIn(0f, 1f)
-    val endScale = LaunchiiAppMotion.CARD_END_SCALE
-    val ex = size.width * (1f - endScale) / 2f
-    val ey = size.height * (1f - endScale) / 2f
-    val end = Rect(ex, ey, size.width - ex, size.height - ey)
-    val rect = lerpRect(bounds, end, p)
-    drawRect(Color.Black.copy(alpha = LaunchiiAppMotion.HOME_DIM * p))
-    val corner = lerp(bounds.width * LaunchiiAppMotion.ICON_RADIUS, LaunchiiAppMotion.WINDOW_CORNER_DP * density, p)
-    drawRoundRect(color.copy(alpha = (p / 0.08f).coerceIn(0f, 1f)), rect.topLeft, rect.size, CornerRadius(corner))
-    icon ?: return
-    val side = lerp(bounds.width, LaunchiiAppMotion.SPLASH_ICON_DP * density, p)
-    val center = rect.center
-    val iconRect = Rect(center.x - side / 2f, center.y - side / 2f, center.x + side / 2f, center.y + side / 2f)
-    val clip = Path().apply { addRoundRect(RoundRect(iconRect, CornerRadius(lerp(side * 0.30f, side * 0.5f, p)))) }
-    val alpha = (1f - ((p - 0.38f) / 0.52f).coerceIn(0f, 1f)).coerceIn(0f, 1f)
-    if (alpha > 0f && side > 0f) clipPath(clip) {
-        drawImage(icon, dstOffset = androidx.compose.ui.unit.IntOffset(iconRect.left.roundToInt(), iconRect.top.roundToInt()),
-            dstSize = androidx.compose.ui.unit.IntSize(side.roundToInt(), side.roundToInt()), alpha = alpha)
-    }
-}
+    // Curved path: quadratic Bezier whose control point keeps x at the icon and pulls y 80% of the way,
+    // so the card rises (or falls) first and slides sideways later.
+    val dx = c1x - c0x
+    val dy = c1y - c0y
+    val inv = 1f - pc
+    val cx = c0x + dx * pc * pc
+    val cy = c0y + dy * (2f * inv * pc * 0.8f + pc * pc)
 
-/** Aura: a coloured glow grows out of the tapped icon while Home dims. */
-private fun DrawScope.drawAura(bounds: Rect, color: Color, progress: Float) {
-    val p = progress.coerceIn(0f, 1f)
-    drawRect(Color.Black.copy(alpha = 0.48f * p))
-    val from = bounds.center
-    val center = Offset(lerp(from.x, size.width / 2f, p), lerp(from.y, size.height * 0.47f, p))
-    val radius = lerp(bounds.width * 0.28f, size.width * 0.92f, p)
-    drawCircle(Brush.radialGradient(listOf(color.copy(alpha = 0.92f * p), color.copy(alpha = 0.36f * p), Color.Transparent), center, radius), radius, center)
-    drawCircle(Brush.radialGradient(listOf(Color.White.copy(alpha = 0.25f * p), Color.Transparent), center, radius * 0.55f), radius * 0.55f, center)
-}
+    // Size: slow start (icon dwells, dips), then swells; height leads width a little.
+    val sizeT = Math.pow(pr.toDouble(), SignatureMotion.SIZE_LAG.toDouble()).toFloat()
+    val heightT = if (sizeT <= 1f) Math.pow(sizeT.toDouble(), 0.88).toFloat() else sizeT
+    val dip = 1f - SignatureMotion.DIP * kotlin.math.sin(Math.PI * (pc / 0.32f).coerceIn(0f, 1f)).toFloat()
+    var w = lerp(w0 * dip, screenW, sizeT)
+    var h = lerp(h0 * dip, screenH, heightT)
 
-/** Shutter: staggered horizontal colour slats roll out from the icon row. */
-private fun DrawScope.drawShutter(bounds: Rect, color: Color, progress: Float) {
-    val p = progress.coerceIn(0f, 1f)
-    drawRect(Color.Black.copy(alpha = 0.16f * p))
-    val count = 14
-    val slatHeight = size.height / count
-    val origin = bounds.center.y
-    for (i in 0 until count) {
-        val top = i * slatHeight
-        val stagger = kotlin.math.abs(top + slatHeight / 2f - origin) / size.height * 0.22f
-        val local = ((p - stagger) / (1f - stagger)).coerceIn(0f, 1f)
-        if (local <= 0f) continue
-        val eased = local * local * (3f - 2f * local)
-        val height = slatHeight * eased
-        val y = if (top + slatHeight / 2f < origin) top + slatHeight - height else top
-        clipRect(0f, top, size.width, top + slatHeight) {
-            drawRect(color.copy(alpha = 0.86f * eased), Offset(0f, y), androidx.compose.ui.geometry.Size(size.width, height))
-            drawRect(Color.White.copy(alpha = 0.12f * eased), Offset(0f, y), androidx.compose.ui.geometry.Size(size.width, 1.5f * density))
+    // Tilt: leans into the direction of travel, strongest for icons far from the centre, zero at both ends.
+    val side = if (dx >= 0f) 1f else -1f
+    val reach = (kotlin.math.abs(dx) / (screenW / 2f)).coerceIn(0f, 1f)
+    val angle = side * SignatureMotion.MAX_TILT_DEG * (0.35f + 0.65f * reach) *
+        kotlin.math.sin(Math.PI * pc).toFloat()
+    // Grow a hair so a tilted card never exposes the home screen at the screen corners.
+    val cover = 0.5f * (screenW + screenH) * kotlin.math.sin(Math.toRadians(kotlin.math.abs(angle).toDouble())).toFloat() * smooth(sizeT)
+    w += cover * 2f
+    h += cover * 2f
+
+    val corner = lerp(w0 * 0.2237f * dip, Motion.APP_WINDOW_CORNER_DP * density, smooth(sizeT))
+        .coerceAtMost(minOf(w, h) / 2f)
+    val left = cx - w / 2f
+    val top = cy - h / 2f
+
+    rotate(angle, Offset(cx, cy)) {
+        // Card colour fades in over the first moments; at progress 0 only the real icon is visible.
+        val cardAlpha = smooth(pc / 0.18f)
+        if (cardAlpha > 0f) drawRoundRect(color.copy(alpha = cardAlpha), Offset(left, top), Size(w, h), CornerRadius(corner))
+        // The real tapped icon rides on the card and dissolves as the card takes over.
+        val iconAlpha = 1f - smooth((pc - 0.14f) / 0.42f)
+        if (icon != null && iconAlpha > 0f) {
+            val iconSide = minOf(minOf(w, h), w0 * dip * lerp(1f, 1.5f, smooth(sizeT)))
+            val il = cx - iconSide / 2f
+            val ti = cy - iconSide / 2f
+            val clip = Path().apply { addRoundRect(RoundRect(Rect(il, ti, il + iconSide, ti + iconSide), CornerRadius(iconSide * 0.2237f))) }
+            clipPath(clip) {
+                drawImage(
+                    icon,
+                    dstOffset = androidx.compose.ui.unit.IntOffset(il.roundToInt(), ti.roundToInt()),
+                    dstSize = androidx.compose.ui.unit.IntSize(iconSide.roundToInt().coerceAtLeast(1), iconSide.roundToInt().coerceAtLeast(1)),
+                    alpha = iconAlpha,
+                )
+            }
         }
     }
 }
-
-/** Orbit: six app-coloured lights circle the icon as the screen darkens. */
-private fun DrawScope.drawOrbit(bounds: Rect, color: Color, progress: Float) {
-    val p = progress.coerceIn(0f, 1f)
-    drawRect(Color.Black.copy(alpha = 0.42f * p))
-    val center = Offset(lerp(bounds.center.x, size.width / 2f, p), lerp(bounds.center.y, size.height / 2f, p))
-    val radius = lerp(bounds.width * 0.22f, size.width * 0.23f, p)
-    drawCircle(color.copy(alpha = 0.18f * p), radius * 1.45f, center)
-    for (i in 0 until 6) {
-        val angle = (i * (2f * PI.toFloat() / 6f)) + p * 2f * PI.toFloat()
-        val x = center.x + cos(angle) * radius
-        val y = center.y + sin(angle) * radius
-        val dot = lerp(2.5f, 8f, p) * density
-        drawCircle(Brush.radialGradient(listOf(Color.White.copy(alpha = 0.95f * p), color.copy(alpha = 0.75f * p), Color.Transparent), Offset(x, y), dot * 2.8f), dot * 2.8f, Offset(x, y))
-        drawCircle(Color.White.copy(alpha = 0.9f * p), dot * 0.42f, Offset(x, y))
-    }
-}
-
-/** Anticipate: a small pull-back, then a forward lunge. */
-private fun DrawScope.drawAnticipate(bounds: Rect, color: Color, progress: Float) {
-    val p = progress.coerceIn(0f, 1f)
-    val wind = (p / 0.24f).coerceIn(0f, 1f)
-    val go = ((p - 0.24f) / 0.76f).coerceIn(0f, 1f)
-    val scale = if (p < 0.24f) 1f - 0.035f * wind else 0.965f + 0.10f * go
-    val insetX = (size.width * (1f - scale)) / 2f
-    val insetY = (size.height * (1f - scale)) / 2f
-    drawRect(Color.Black.copy(alpha = 0.22f * p))
-    drawRoundRect(color.copy(alpha = 0.40f * p), Offset(insetX, insetY), androidx.compose.ui.geometry.Size(size.width - 2 * insetX, size.height - 2 * insetY), CornerRadius(24f.dp.toPx()))
-    val flash = (1f - kotlin.math.abs(p - 0.42f) / 0.42f).coerceIn(0f, 1f)
-    drawRect(Brush.verticalGradient(listOf(Color.Transparent, color.copy(alpha = 0.12f * flash), Color.Transparent)))
-}
-
-/** Scan: two luminous rails separate from the icon, leaving a frosted band between them. */
-private fun DrawScope.drawScan(bounds: Rect, color: Color, progress: Float) {
-    val p = progress.coerceIn(0f, 1f)
-    drawRect(Color.Black.copy(alpha = 0.18f * p))
-    val origin = bounds.center.y
-    val gap = lerp(bounds.width * 0.16f, size.height * 0.48f, p)
-    val top = origin - gap
-    val bottom = origin + gap
-    drawRect(color.copy(alpha = 0.10f * p), Offset(0f, top), androidx.compose.ui.geometry.Size(size.width, (bottom - top).coerceAtLeast(0f)))
-    val lineAlpha = (0.95f * p)
-    drawLine(Color.White.copy(alpha = lineAlpha), Offset(0f, top), Offset(size.width, top), 2.2f * density)
-    drawLine(color.copy(alpha = lineAlpha), Offset(0f, bottom), Offset(size.width, bottom), 2.2f * density)
-    val sweep = ((p * 1.8f) % 1f) * size.height
-    drawRect(Brush.verticalGradient(listOf(Color.Transparent, Color.White.copy(alpha = 0.18f * p), color.copy(alpha = 0.10f * p), Color.Transparent), sweep - 45f * density, sweep + 45f * density))
-}
-
-/** Mist: soft colour clouds roll in from the edges and gather over the app. */
-private fun DrawScope.drawMist(bounds: Rect, color: Color, progress: Float) {
-    val p = progress.coerceIn(0f, 1f)
-    drawRect(Color.Black.copy(alpha = 0.10f * p))
-    val radius = size.width * 0.48f * p
-    val edge = listOf(
-        Offset(-radius * 0.34f, size.height * 0.22f), Offset(size.width + radius * 0.32f, size.height * 0.30f),
-        Offset(-radius * 0.25f, size.height * 0.72f), Offset(size.width + radius * 0.28f, size.height * 0.78f),
-        Offset(size.width * 0.5f, -radius * 0.45f), Offset(size.width * 0.5f, size.height + radius * 0.42f),
-    )
-    edge.forEachIndexed { i, start ->
-        val target = Offset(size.width / 2f + if (i % 2 == 0) -size.width * 0.10f else size.width * 0.10f, size.height * 0.48f + (i - 2.5f) * 9f * density)
-        val center = Offset(lerp(start.x, target.x, p), lerp(start.y, target.y, p))
-        val cloudRadius = (radius * (if (i % 2 == 0) 0.78f else 0.62f)).coerceAtLeast(1f)
-        drawCircle(Brush.radialGradient(listOf(Color.White.copy(alpha = 0.22f * p), color.copy(alpha = 0.18f * p), Color.Transparent), center, cloudRadius), cloudRadius, center)
-    }
-}
-
-private const val ICON_END_SCALE = 1.25f

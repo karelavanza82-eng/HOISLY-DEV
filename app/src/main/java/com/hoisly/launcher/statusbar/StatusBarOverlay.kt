@@ -33,11 +33,16 @@ class StatusBarOverlay(
     private var prefs = StatusBarPreferences()
     private var blackIcons: Boolean? = null
     private var barHeight = 0
+    private var layout: WindowManager.LayoutParams? = null
     private var jobs = emptyList<Job>()
 
     private val poll = object : Runnable {
         override fun run() {
+            ensureAttached()
+            updateVisibility()
             sampleNow()
+            // ensureAttached() may have re-posted this runnable already.
+            handler.removeCallbacks(this)
             handler.postDelayed(this, POLL_MS)
         }
     }
@@ -47,9 +52,17 @@ class StatusBarOverlay(
         jobs = listOf(
             scope.launch { StatusBarStore.state.collect { apply(it) } },
             scope.launch {
-                combine(IslandBus.shadeOpen, IslandBus.keyguard, IslandBus.screenOn, IslandBus.landscape) { shade, keyguard, on, _ ->
-                    on && !shade && !keyguard
-                }.collect { visibleByState = it; updateVisibility() }
+                combine(IslandBus.shadeOpen, IslandBus.keyguard, IslandBus.screenOn) { shade, keyguard, on ->
+                    Triple(shade, keyguard, on)
+                }.collect { (shade, keyguard, on) ->
+                    shadeOpenState = shade
+                    keyguardState = keyguard
+                    screenOnState = on
+                    updateVisibility()
+                }
+            },
+            scope.launch {
+                StatusBarStore.landscapeGesture.collect { landscapeGestureActive = it; updateVisibility() }
             },
         )
     }
@@ -68,12 +81,38 @@ class StatusBarOverlay(
         updateVisibility()
     }
 
+    /** Rotation or display-size change: the status bar height differs, and the window may have been dropped. */
+    fun onConfigurationChanged() {
+        val v = view ?: return
+        val height = statusBarHeightPx()
+        layout?.let { lp ->
+            if (height != barHeight || lp.height != height) {
+                barHeight = height
+                lp.height = height
+                runCatching { wm.updateViewLayout(v, lp) }
+            }
+        }
+        ensureAttached()
+        updateVisibility()
+    }
+
+    /** The system can silently drop an accessibility overlay (service reconnect, display change). */
+    private fun ensureAttached() {
+        val v = view ?: return
+        if (v.isAttachedToWindow || v.windowToken != null) return
+        detach()
+        if (prefs.enabled) apply(prefs)
+    }
+
     /** Called by the service when the user grants READ_PHONE_STATE, so the 5G label shows up. */
     fun refreshTelephony() {
         monitor?.refreshTelephony()
     }
 
-    private var visibleByState = true
+    private var screenOnState = true
+    private var shadeOpenState = false
+    private var keyguardState = false
+    private var landscapeGestureActive = false
 
     private fun apply(next: StatusBarPreferences) {
         prefs = next
@@ -116,6 +155,7 @@ class StatusBarOverlay(
         }
         if (runCatching { wm.addView(v, lp) }.isFailure) return
         view = v
+        layout = lp
         monitor = DeviceStatusMonitor(service) { v.state = it }.also { it.start() }
         handler.postDelayed(poll, POLL_MS)
     }
@@ -126,18 +166,21 @@ class StatusBarOverlay(
         monitor = null
         view?.let { runCatching { wm.removeView(it) } }
         view = null
+        layout = null
         blackIcons = null
     }
 
     private fun updateVisibility() {
         val v = view ?: return
         val landscape = service.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
-        // Landscape is always unobstructed: hide the custom overlay and, when the optional
-        // secure-setting grant exists, hide the duplicated native status icons as well.
-        val show = visibleByState && !landscape
+        // In landscape the custom bar stays hidden at rest, but is revealed while the user
+        // pulls down from the top edge. The native icons remain hidden to avoid duplication.
+        val show = screenOnState &&
+            (!shadeOpenState || keyguardState || (landscape && landscapeGestureActive)) &&
+            (!landscape || !prefs.hideInLandscape || landscapeGestureActive)
         val target = if (show) View.VISIBLE else View.INVISIBLE
         if (v.visibility != target) v.visibility = target
-        SystemIconHider.apply(service, hide = prefs.hideSystemIcons || landscape)
+        SystemIconHider.apply(service, hide = prefs.hideSystemIcons || (landscape && prefs.hideInLandscape))
     }
 
     private fun sampleNow() {

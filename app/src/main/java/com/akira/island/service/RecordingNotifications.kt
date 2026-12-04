@@ -15,7 +15,17 @@ internal data class RecordingMatch(
 
 private val screenRecorders = setOf("com.miui.screenrecorder", "com.coloros.screenrecorder", "com.oplus.screenrecorder",
     "com.samsung.android.app.screenrecorder", "com.samsung.android.app.smartcapture", "com.huawei.screenrecorder",
-    "com.hihonor.screenrecorder", "com.android.systemui")
+    "com.hihonor.screenrecorder", "com.android.systemui",
+    // Transsion (Tecno/Infinix/itel): HiOS and XOS ship their own screen recorder instead of the AOSP one.
+    "com.transsion.screenrecorder", "com.hios.screenrecorder", "com.xos.screenrecorder",
+    "com.transsion.systemscreenrecord", "com.transsion.recorder",
+    // Popular third-party screen recorders. They still use NotificationListener evidence for live state;
+    // package matching alone never marks an app as recording.
+    "com.hecorat.screenrecorder.free", "videoeditor.videorecorder.screenrecorder",
+    "com.inshot.xrecorder", "com.kimcy929.screenrecorder",
+    "com.rsupport.mvagent", "com.duapps.recorder",
+    "com.screenrecorder.recorder", "com.recorder.screenrecorder",
+    "com.tianxingjian.screenshot", "com.mobizen", "com.sand.airdroid")
 private val voiceRecorders = setOf("com.android.soundrecorder", "com.miui.soundrecorder", "com.coloros.soundrecorder",
     "com.oplus.soundrecorder", "com.sec.android.app.voicenote", "com.google.android.apps.recorder", "com.huawei.soundrecorder",
     "com.hihonor.soundrecorder", "com.android.bbksoundrecorder", "com.asus.soundrecorder", "com.transsion.soundrecorder",
@@ -90,7 +100,12 @@ internal fun classifyRecording(
             hasProgress && (!known || !explicitActive && !hasChronometer && !hasPauseAction && !hasResumeAction))) return RecordingMatch()
     val activeControls = controls
     val recording = tapStop || known && (explicitActive || hasChronometer || hasElapsedTime || activeControls) ||
-        recordWords && activeControls || explicitActive && (hasChronometer || hasElapsedTime)
+        recordWords && activeControls || explicitActive && (hasChronometer || hasElapsedTime) ||
+        // A known screen recorder whose own notification text names the action ("Merekam layar...", "Recording
+        // screen...") is recording even when none of its action buttons could be read: some OEM notifications
+        // (the stock Android recorder included) don't always expose Stop/Pause in a form the heuristics above
+        // can parse, but the known package plus its own wording is already conclusive on its own.
+        (knownScreen && recordWords && (ongoing || foregroundService))
     if (!recording) return RecordingMatch()
     val kind = when {
         knownScreen -> RecordingKind.SCREEN

@@ -31,7 +31,19 @@ class LauncherSettings private constructor(context: Context) {
 
     init {
         migrateOnboarding()
+        migrateAppAnimationStyle()
+        migrateUnlockAnimationStyle()
         prefs.migrateHomeBehavior()
+    }
+
+    /** The app-animation picker is gone (single HOISLY SIGNATURE): drop the stale stored choice, never read it. */
+    private fun migrateAppAnimationStyle() {
+        if (prefs.contains(LEGACY_KEY_APP_ANIMATION_STYLE)) prefs.edit { remove(LEGACY_KEY_APP_ANIMATION_STYLE) }
+    }
+
+    /** The unlock-style picker (Bloom / Frost / Blur) is gone: drop the stale stored choice, never read it. */
+    private fun migrateUnlockAnimationStyle() {
+        if (prefs.contains(LEGACY_KEY_UNLOCK_ANIMATION_STYLE)) prefs.edit { remove(LEGACY_KEY_UNLOCK_ANIMATION_STYLE) }
     }
 
     private val _state = MutableStateFlow(read())
@@ -65,9 +77,7 @@ class LauncherSettings private constructor(context: Context) {
             putBoolean(KEY_OPEN_ANIM, next.openCloseAnimation)
             putBoolean(KEY_RESUME_ANIM, next.resumeAnimation)
             putInt(KEY_ANIMATION_SPEED, next.animationSpeedPercent)
-            putString(KEY_APP_ANIMATION_STYLE, next.appAnimationStyle)
             com.hoisly.launcher.ui.theme.Motion.setSpeedPercent(next.animationSpeedPercent)
-            putBoolean(KEY_LOCK_AFTER_SLEEP, next.showLockScreenAfterSleep)
             putFloat(KEY_GLASS_TINT, next.glassTint)
             putBoolean(KEY_GLASS_EDGE, next.glassEdge)
             putString(KEY_GLASS_MODE, next.glassMode.name)
@@ -99,10 +109,85 @@ class LauncherSettings private constructor(context: Context) {
             putStringSet(KEY_HIDDEN_MENU, next.hiddenMenuActions.map { it.name }.toSet())
             putBoolean(KEY_DYNAMIC_COLOR, next.dynamicColor)
             putIsland(next.island)
-            putPanels(next.panels)
             putBoolean(KEY_ONBOARDING_DONE, next.onboardingDone)
+            putFloat(KEY_WALLPAPER_DIM, next.wallpaperDim)
+            putBoolean(KEY_KEEP_SCREEN_ON, next.keepScreenOn)
+            putString(KEY_ORIENTATION, next.orientationLock.name)
+            putBoolean(KEY_HIDE_NAV_BAR, next.hideNavigationBar)
+            putFloat(KEY_SETTINGS_TEXT_SCALE, next.settingsTextScale)
+            putFloat(KEY_SETTINGS_DIM, next.settingsDim)
+            putBoolean(KEY_SHOW_FPS, next.showFps)
         }
     }
+
+    // region UI Lab: look presets
+
+    /**
+     * The current look (glass, icons, animation, dock, grid margins, UI Lab sliders) as one line of text
+     * that can be pasted into another Hoisly ([importLookCode]). Layout, hidden apps, names, icon packs
+     * and the like are not part of it. Values keep their type ("f:", "i:", "b:", "s:" prefix).
+     */
+    fun exportLookCode(): String {
+        val json = JSONObject()
+        prefs.all.forEach { (key, value) ->
+            if (!isLookKey(key)) return@forEach
+            val encoded = when (value) {
+                is Boolean -> "b:$value"
+                is Int -> "i:$value"
+                is Long -> "l:$value"
+                is Float -> "f:$value"
+                is String -> "s:$value"
+                else -> null
+            }
+            if (encoded != null) json.put(key, encoded)
+        }
+        val payload = android.util.Base64.encodeToString(json.toString().toByteArray(Charsets.UTF_8), android.util.Base64.NO_WRAP or android.util.Base64.URL_SAFE)
+        return LOOK_PREFIX + payload
+    }
+
+    /** Applies a code made by [exportLookCode]. Returns how many values were applied, or -1 when [code] is not a valid code. */
+    fun importLookCode(code: String): Int {
+        val trimmed = code.trim()
+        if (!trimmed.startsWith(LOOK_PREFIX)) return -1
+        val values = runCatching {
+            val text = String(android.util.Base64.decode(trimmed.removePrefix(LOOK_PREFIX), android.util.Base64.URL_SAFE), Charsets.UTF_8)
+            val json = JSONObject(text)
+            json.keys().asSequence().filter { isLookKey(it) }.mapNotNull { key ->
+                val raw = json.getString(key)
+                if (raw.length < 2 || raw[1] != ':') return@mapNotNull null
+                val body = raw.substring(2)
+                val typed: Any? = when (raw[0]) {
+                    'b' -> body.toBooleanStrictOrNull()
+                    'i' -> body.toIntOrNull()
+                    'l' -> body.toLongOrNull()
+                    'f' -> body.toFloatOrNull()
+                    's' -> body
+                    else -> null
+                }
+                typed?.let { key to it }
+            }.toList()
+        }.getOrNull() ?: return -1
+        if (values.isEmpty()) return -1
+        write {
+            values.forEach { (key, value) ->
+                when (value) {
+                    is Boolean -> putBoolean(key, value)
+                    is Int -> putInt(key, value)
+                    is Long -> putLong(key, value)
+                    is Float -> putFloat(key, value)
+                    is String -> putString(key, value)
+                }
+            }
+        }
+        return values.size
+    }
+
+    /** Puts every look value back to its default; layout, hidden apps, names and custom icons stay. */
+    fun resetLook() {
+        write { prefs.all.keys.filter { isLookKey(it) }.forEach { remove(it) } }
+    }
+
+    // endregion
 
     /** "Get Started" on the last onboarding step: the setup is never shown again. */
     fun completeOnboarding(): Unit = update { it.copy(onboardingDone = true) }
@@ -126,10 +211,6 @@ class LauncherSettings private constructor(context: Context) {
     fun setOpenCloseAnimation(value: Boolean): Unit = update { it.copy(openCloseAnimation = value) }
     fun setResumeAnimation(value: Boolean): Unit = update { it.copy(resumeAnimation = value) }
     fun setAnimationSpeedPercent(value: Int): Unit = update { it.copy(animationSpeedPercent = value.coerceIn(0, 100)) }
-    fun setAppAnimationStyle(value: String): Unit = update {
-        val supported = setOf("HOISLY", "IOS27", "AURA", "SHUTTER", "ORBIT", "ANTICIPATE", "SCAN", "MIST")
-        it.copy(appAnimationStyle = value.takeIf { key -> key in supported } ?: "HOISLY")
-    }
     fun setPageTransition(value: PageTransition): Unit = update { it.copy(pageTransition = value) }
     fun setTextScale(value: Float): Unit = update { it.copy(textScale = value) }
     fun setLayoutLocked(value: Boolean): Unit = update { it.copy(layoutLocked = value) }
@@ -200,10 +281,6 @@ class LauncherSettings private constructor(context: Context) {
         openCloseAnimation = prefs.getBoolean(KEY_OPEN_ANIM, true),
         resumeAnimation = prefs.getBoolean(KEY_RESUME_ANIM, true),
         animationSpeedPercent = prefs.getInt(KEY_ANIMATION_SPEED, 30).coerceIn(0, 100).also { com.hoisly.launcher.ui.theme.Motion.setSpeedPercent(it) },
-        appAnimationStyle = prefs.getString(KEY_APP_ANIMATION_STYLE, "HOISLY")
-            ?.takeIf { it in setOf("HOISLY", "IOS27", "AURA", "SHUTTER", "ORBIT", "ANTICIPATE", "SCAN", "MIST") }
-            ?: "HOISLY",
-        showLockScreenAfterSleep = prefs.getBoolean(KEY_LOCK_AFTER_SLEEP, true),
         glassTint = prefs.getFloat(KEY_GLASS_TINT, Defaults.glassTint),
         glassEdge = prefs.getBoolean(KEY_GLASS_EDGE, Defaults.glassEdge),
         glassMode = GlassMode.fromStored(prefs.getString(KEY_GLASS_MODE, null), Defaults.glassMode),
@@ -241,8 +318,14 @@ class LauncherSettings private constructor(context: Context) {
         customIcons = readJsonMap(KEY_ICONS) { obj, key -> obj.getLong(key) },
         dynamicColor = prefs.getBoolean(KEY_DYNAMIC_COLOR, Defaults.dynamicColor),
         island = IslandPreferences.fromStored(prefs.all),
-        panels = PanelPreferences.fromStored(prefs.all),
         onboardingDone = prefs.getBoolean(KEY_ONBOARDING_DONE, Defaults.onboardingDone),
+        wallpaperDim = prefs.getFloat(KEY_WALLPAPER_DIM, Defaults.wallpaperDim),
+        keepScreenOn = prefs.getBoolean(KEY_KEEP_SCREEN_ON, Defaults.keepScreenOn),
+        orientationLock = OrientationLock.fromStored(prefs.getString(KEY_ORIENTATION, null)),
+        hideNavigationBar = prefs.getBoolean(KEY_HIDE_NAV_BAR, Defaults.hideNavigationBar),
+        settingsTextScale = prefs.getFloat(KEY_SETTINGS_TEXT_SCALE, Defaults.settingsTextScale),
+        settingsDim = prefs.getFloat(KEY_SETTINGS_DIM, Defaults.settingsDim),
+        showFps = prefs.getBoolean(KEY_SHOW_FPS, Defaults.showFps),
     )
 
     /** An inherited value is stored as a missing key. */
@@ -313,8 +396,10 @@ class LauncherSettings private constructor(context: Context) {
         private const val KEY_OPEN_ANIM = "open_close_animation"
         private const val KEY_RESUME_ANIM = "resume_animation"
         private const val KEY_ANIMATION_SPEED = "animation_speed_percent"
-        private const val KEY_APP_ANIMATION_STYLE = "app_animation_style"
-        private const val KEY_LOCK_AFTER_SLEEP = "show_lock_screen_after_sleep"
+        /** Retired picker (HIOSLY 1-3): the key is only ever removed, see [migrateAppAnimationStyle]. */
+        private const val LEGACY_KEY_APP_ANIMATION_STYLE = "app_animation_style"
+        /** Retired picker (Bloom / Frost / Blur): only ever removed, see [migrateUnlockAnimationStyle]. */
+        private const val LEGACY_KEY_UNLOCK_ANIMATION_STYLE = "unlock_animation_style"
         private const val KEY_HIDDEN = "hidden_apps"
         private const val KEY_LABELS = "custom_labels"
         private const val KEY_ICONS = "custom_icons"
@@ -346,6 +431,30 @@ class LauncherSettings private constructor(context: Context) {
         private const val KEY_HIDDEN_MENU = "hidden_menu_actions"
         private const val KEY_ONBOARDING_DONE = "onboarding_done"
         private const val KEY_DYNAMIC_COLOR = "dynamic_color"
+        private const val KEY_WALLPAPER_DIM = "lab_wallpaper_dim"
+        private const val KEY_KEEP_SCREEN_ON = "lab_keep_screen_on"
+        private const val KEY_ORIENTATION = "lab_orientation"
+        private const val KEY_HIDE_NAV_BAR = "lab_hide_nav_bar"
+        private const val KEY_SETTINGS_TEXT_SCALE = "lab_settings_text_scale"
+        private const val KEY_SETTINGS_DIM = "lab_settings_dim"
+        private const val KEY_SHOW_FPS = "lab_show_fps"
+
+        private const val LOOK_PREFIX = "HOISLY-LOOK:"
+
+        /** Preference keys that belong to the look of the launcher (shared by look codes and the look reset). */
+        private val LOOK_KEYS: Set<String> = setOf(
+            KEY_BLUR, KEY_CUSTOM_TEXT, KEY_TEXT_SCALE, KEY_LABEL_SPACING,
+            KEY_GRID_SIDE, KEY_GRID_TOP, KEY_GRID_BOTTOM, KEY_GRID_ALIGNMENT,
+            KEY_TRANSITION, KEY_OPEN_ANIM, KEY_RESUME_ANIM, KEY_ANIMATION_SPEED,
+            KEY_GLASS_TINT, KEY_GLASS_EDGE, KEY_GLASS_MODE, KEY_GLASS_REFRACTION, KEY_GLASS_TILT,
+            KEY_HOME_BLUR, KEY_HOME_BLUR_RADIUS, KEY_MENU_DIM,
+            KEY_ICON_SCALE, KEY_ICON_CORNER, KEY_SHOW_LABELS, KEY_ICON_APPEARANCE,
+            KEY_ICON_TINT_WALLPAPER, KEY_ICON_TINT_COLOR, KEY_ICON_TINT_SATURATION, KEY_TINT_CUSTOM_ICONS, KEY_ICON_EDGE,
+            KEY_BADGES, KEY_SHOW_DOCK, KEY_DOCK_SLOTS, KEY_DOCK_BACKGROUND, KEY_SHOW_PILL, KEY_DYNAMIC_COLOR,
+            KEY_WALLPAPER_DIM, KEY_SETTINGS_TEXT_SCALE, KEY_SETTINGS_DIM,
+        )
+
+        private fun isLookKey(key: String): Boolean = key in LOOK_KEYS || key.startsWith("area_")
 
         @Volatile
         private var instance: LauncherSettings? = null

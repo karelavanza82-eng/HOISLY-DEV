@@ -24,6 +24,8 @@ import com.hoisly.launcher.data.renameCategory
 import com.hoisly.launcher.data.syncedWith
 import com.hoisly.launcher.data.visibleApps
 import com.hoisly.launcher.data.GridChange
+import com.hoisly.launcher.data.HomeSetupStore
+import com.hoisly.launcher.data.HomeSetupPreviewRenderer
 import com.hoisly.launcher.data.GridSpec
 import com.hoisly.launcher.data.LayoutData
 import com.hoisly.launcher.data.withGrid
@@ -52,11 +54,15 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
     val repository: AppRepository = AppRepository(app)
 
     private val layoutStore = LayoutStore(app)
+    private val homeSetupStore = HomeSetupStore(app)
+    val homeSetups = MutableStateFlow(homeSetupStore.all(layoutStore.legacyGrid()))
+    val homeSetupMessage = MutableStateFlow<String?>(null)
 
     private val _wallpaper = MutableStateFlow<ImageBitmap?>(null)
     /** Sharp wallpaper for the live home screen preview. */
     val wallpaper: StateFlow<ImageBitmap?> = _wallpaper
 
+    private var glassJob: kotlinx.coroutines.Job? = null
     private val _glass = MutableStateFlow<GlassSource?>(null)
     /** Blurred wallpaper used as the background of sub pages. */
     val glass: StateFlow<GlassSource?> = _glass
@@ -72,9 +78,20 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch { layoutRepository.load() }
     }
 
-    /** Reloads wallpaper-based images (e.g. after the user granted access). */
+    private var glassWallpaperVersion = Int.MIN_VALUE
+
+    /** Reloads the blurred wallpaper only when [version] (see rememberWallpaperVersion) changed. */
+    fun refreshGlassFor(version: Int) {
+        if (version == glassWallpaperVersion) return
+        val first = glassWallpaperVersion == Int.MIN_VALUE
+        glassWallpaperVersion = version
+        if (!first) refreshGlass()
+    }
+
+    /** Reloads wallpaper-based images (e.g. after the user granted access or changed wallpaper). */
     fun refreshGlass() {
-        viewModelScope.launch {
+        glassJob?.cancel()
+        glassJob = viewModelScope.launch {
             // The sharp preview doubles as the rim of Liquid glass in the glass preview.
             val sharp = WallpaperBlur.loadPreview(getApplication())
             _wallpaper.value = sharp
@@ -114,6 +131,56 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
             settings.update { it.copy(gridMargins = margins, gridAlignment = alignment) }
         }
         return true
+    }
+
+
+    fun refreshHomeSetups() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val apps = repository.apps.value
+            val setups = homeSetupStore.all(layoutStore.legacyGrid())
+            // Old saves used to capture the Settings dialog itself. Regenerate those thumbnails
+            // from each setup's own stored layout so existing users also get correct previews.
+            setups.filter { it.previewVersion < 1 }.forEach { setup ->
+                runCatching {
+                    val preview = HomeSetupPreviewRenderer.render(getApplication(), setup.layout, apps)
+                    try { homeSetupStore.updatePreview(setup.id, preview) } finally { preview.recycle() }
+                }
+            }
+            homeSetups.value = homeSetupStore.all(layoutStore.legacyGrid())
+        }
+    }
+
+    fun saveHomeSetup(name: String) {
+        val current = layout.value ?: run { homeSetupMessage.value = "Home Screen belum siap dimuat."; return }
+        val cleanName = name.trim()
+        if (cleanName.isEmpty()) { homeSetupMessage.value = "Masukkan nama setup terlebih dahulu."; return }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val resolved = current.syncedWith(repository.snapshot.value, settings.state.value)
+                val preview = HomeSetupPreviewRenderer.render(getApplication(), resolved, repository.apps.value)
+                try { homeSetupStore.save(cleanName, resolved, layoutStore.legacyGrid(), preview) }
+                finally { preview.recycle() }
+            }.onSuccess {
+                homeSetups.value = it
+                homeSetupMessage.value = "Setup \"$cleanName\" berhasil disimpan dengan gambar Home Screen."
+            }.onFailure { error ->
+                homeSetupMessage.value = "Gagal menyimpan setup: ${error.message ?: "kesalahan tidak diketahui"}"
+            }
+        }
+    }
+
+    fun applyHomeSetup(id: String) {
+        val setup = homeSetups.value.firstOrNull { it.id == id } ?: run { homeSetupMessage.value = "Setup tidak ditemukan."; return }
+        layoutRepository.update(setup.layout)
+        homeSetupMessage.value = "Setup \"${setup.name}\" diterapkan. Kembali ke Home Screen untuk melihat susunannya."
+    }
+
+    fun deleteHomeSetup(id: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { homeSetupStore.delete(id, layoutStore.legacyGrid()) }
+                .onSuccess { homeSetups.value = it; homeSetupMessage.value = "Setup dihapus." }
+                .onFailure { homeSetupMessage.value = "Gagal menghapus setup." }
+        }
     }
 
     // region App Library

@@ -13,21 +13,26 @@ android {
         applicationId = "com.hoisly.launcher"
         minSdk = 31
         targetSdk = 37
-        versionCode = 20101
-        versionName = "2.1.1"
+        versionCode = 20105
+        versionName = "2.2.1"
     }
 
-    // CI signs releases with the project keystore passed through the environment.
+    // CI signs release builds with secrets supplied through the environment.
+    // Debug builds must remain buildable locally without a release keystore.
     val releaseKeystore = providers.environmentVariable("HOISLY_KEYSTORE_FILE").orNull
+    val releaseStorePassword = providers.environmentVariable("HOISLY_KEYSTORE_PASSWORD").orNull
+    val releaseKeyAlias = providers.environmentVariable("HOISLY_KEY_ALIAS").orNull
+    val releaseKeyPassword = providers.environmentVariable("HOISLY_KEY_PASSWORD").orNull
+    val hasReleaseSigning = listOf(releaseKeystore, releaseStorePassword, releaseKeyAlias, releaseKeyPassword).all { !it.isNullOrBlank() }
 
     signingConfigs {
-        if (releaseKeystore != null) {
+        if (hasReleaseSigning) {
             create("release") {
-                storeFile = file(releaseKeystore)
+                storeFile = file(requireNotNull(releaseKeystore))
                 storeType = "PKCS12"
-                storePassword = providers.environmentVariable("HOISLY_KEYSTORE_PASSWORD").get()
-                keyAlias = providers.environmentVariable("HOISLY_KEY_ALIAS").get()
-                keyPassword = providers.environmentVariable("HOISLY_KEY_PASSWORD").get()
+                storePassword = requireNotNull(releaseStorePassword)
+                keyAlias = requireNotNull(releaseKeyAlias)
+                keyPassword = requireNotNull(releaseKeyPassword)
             }
         }
     }
@@ -49,15 +54,17 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            signingConfig = signingConfigs.getByName(
-                if (releaseKeystore != null) "release" else "debug"
-            )
+            if (hasReleaseSigning) signingConfig = signingConfigs.getByName("release")
         }
     }
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    androidResources {
+        noCompress += listOf("ttf")
     }
 
     buildFeatures {
@@ -84,6 +91,8 @@ dependencies {
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.compose.material3:material3")
+    // XML Material3 theme resources used by Theme.IOSKeyboard in res/values/styles.xml.
+    implementation("com.google.android.material:material:1.12.0")
     implementation("androidx.compose.material:material-icons-core")
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.compose.ui:ui-tooling-preview")
@@ -101,7 +110,9 @@ dependencies {
     implementation("androidx.savedstate:savedstate-ktx:1.2.1")
     implementation("dev.rikka.shizuku:api:13.1.5")
     implementation("dev.rikka.shizuku:provider:13.1.5")
+    implementation("org.lsposed.hiddenapibypass:hiddenapibypass:4.3")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20260814")
+
 }
